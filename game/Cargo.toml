@@ -1,0 +1,30 @@
+[package]
+name = "sfex3_pak"
+description = "Runs the program of the Street Fighter EX3 disc on OpenKumite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[features]
+# for the builder: makes a pak's logic faster by what is on the disc
+translate = ["dep:wasm-encoder"]
+
+[dependencies]
+wasm-encoder = { version = "0.264", default-features = false, optional = true }
+kumite_sdk = { git = "https://github.com/openkumite/openkumite", branch = "main", features = ["console"] }
+anyhow.workspace = true
+
+[dev-dependencies]
+png = "0.18"
+
+[lints]
+workspace = true
+
+[[example]]
+name = "translate"
+required-features = ["translate"]
