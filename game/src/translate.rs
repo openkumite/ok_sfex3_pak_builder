@@ -835,15 +835,67 @@ impl Body {
                 if !known(&step) || reaches(&step) || step.k == vu::K::Kick {
                     return Ok(false);
                 }
-                self.step(&Step { noted: step.noted && self.flags, ..step }, self.flags, 0)?;
+                let stays = if self.flags { Asked::ALL.stay } else { 0 };
+                self.step(&Step { noted: step.noted && self.flags, ..step }, stays, 0)?;
                 if matches!(step.k, vu::K::Div | vu::K::Sqrt | vu::K::Rsqrt) {
-                    self.step(&Step { k: vu::K::TakeQ, ..step }, false, 0)?;
+                    self.step(&Step { k: vu::K::TakeQ, ..step }, 0, 0)?;
                 }
             }
             _ => return Ok(false),
         }
         let _ = I32;
         Ok(true)
+    }
+}
+
+/// The places of the flags in their short form.
+const ZERO: i32 = 0;
+const NEGATIVE: i32 = 1;
+const LARGE: i32 = 3;
+
+/// Which flags are asked for from here on: how many of the last results', and which of those that stay.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Asked {
+    last: u8,
+    stay: u8,
+}
+impl Asked {
+    const ALL: Self = Self { last: 5, stay: 0xb };
+    fn or(self, o: Self) -> Self {
+        Self { last: self.last.max(o.last), stay: self.stay | o.stay }
+    }
+    /// Before these steps, if this is after them. Results are noted only where they are asked for; `stays` takes the
+    /// flags that stay, for each step.
+    fn before(self, steps: &mut [Step], stays: &mut Vec<u8>) -> Self {
+        use vu::K::*;
+        let mut now = self;
+        stays.clear();
+        for s in steps.iter_mut().rev() {
+            let mut stay = 0;
+            match s.k {
+                // (the newer results that it does not see yet are counted, so they are noted, too)
+                MacEq | MacAnd | MacOr => now.last = now.last.max(s.t + 1),
+                StatusEq | StatusAnd | StatusOr => {
+                    now.last = now.last.max(s.t + 1);
+                    now.stay |= if s.k == StatusAnd { (s.x >> 6) as u8 & Self::ALL.stay } else { Self::ALL.stay };
+                }
+                StickSet => {
+                    s.noted = now.last > 0;
+                    // (who asks may still see the flags from before)
+                    now.stay = if now.last > 1 { now.stay } else { 0 };
+                    now.last = if now.last > 0 { (now.last - 1).max(1) } else { 0 };
+                }
+                _ if s.noted => {
+                    stay = now.stay;
+                    s.noted = now.last > 0;
+                    now.last = now.last.saturating_sub(u8::from(s.noted));
+                }
+                _ => {}
+            }
+            stays.push(stay);
+        }
+        stays.reverse();
+        now
     }
 }
 
@@ -886,8 +938,8 @@ impl Body {
     }
     /// Within what the console can count to.
     fn four_kept(&mut self) {
-        let v = self.keep(ValType::V128);
-        w!(self; v128_const(four(-f32::MAX)), local_get(v), f32x4_pmax, v128_const(four(f32::MAX)), f32x4_pmin);
+        // (as whole numbers the bits of what is too large are beyond those of the largest number, on either side of zero)
+        w!(self; v128_const(four(f32::MAX)), i32x4_min_s, v128_const(four(-f32::MAX)), i32x4_min_u);
     }
     fn divided(&mut self, a: u32, b: u32) {
         w!(self; local_get(b), f32_const(0_f32.into()), f32_eq);
@@ -940,26 +992,50 @@ impl Body {
         let k = self.ring(offset_of!(Vu, result_at), newer, 4);
         w!(self; local_get(k), i32_load(arg(offset_of!(Vu, stuck))), i32_const(6), i32_shl, i32_or);
     }
-    /// The result on the stack goes to the step's register, and its flags to theirs.
-    fn done(&mut self, s: &Step, sticks: bool) {
+    /// Notes in the ring what is in the local `v`, of which the parts `m` count. Gives the place for its other flags.
+    fn note(&mut self, v: u32, m: impl FnOnce(&mut Self)) -> u32 {
+        let (to, k) = self.ring_next(offset_of!(Vu, result_at), 16);
+        w!(self; local_get(to), local_get(v), v128_store(arg(offset_of!(Vu, results))));
+        w!(self; local_get(k), i32_const(4), i32_mul, local_get(VU), i32_add);
+        let k = self.keep(ValType::I32);
+        w!(self; local_get(k));
+        m(self);
+        w!(self; i32_store(arg(offset_of!(Vu, counted))));
+        k
+    }
+    /// The result on the stack goes to the step's register, and the flags that are asked for later to theirs.
+    fn done(&mut self, s: &Step, stays: u8) {
+        if s.d == vu::ACC && !s.noted && stays == 0 {
+            // (what is added to it is kept in the end)
+            self.put(s.d, s.m);
+            return;
+        }
         self.four_kept();
-        if s.noted {
+        if s.noted || stays != 0 {
             let v = self.keep(ValType::V128);
-            let at = offset_of!(Vu, result_at);
-            let (to, k) = self.ring_next(at, 16);
-            w!(self; local_get(to), local_get(v), v128_store(arg(offset_of!(Vu, results))));
-            w!(self; local_get(k), i32_const(4), i32_mul, local_get(VU), i32_add);
-            let k = self.keep(ValType::I32);
-            w!(self; local_get(k), i32_const(s.m.into()), i32_store(arg(offset_of!(Vu, counted))));
-            if sticks {
-                self.mac(0);
-                self.short_flags();
+            for (bit, flag) in [(1, ZERO), (2, NEGATIVE), (8, LARGE)] {
+                if stays & bit == 0 {
+                    continue;
+                }
                 self.get(Var::Sticky);
-                w!(self; i32_or);
+                w!(self; local_get(v));
+                match flag {
+                    ZERO => w!(self; v128_const(0), f32x4_eq),
+                    LARGE => w!(self; f32x4_abs, v128_const(four(f32::MAX)), f32x4_eq),
+                    _ => {}
+                }
+                // (here the first part's bit is the lowest)
+                w!(self; i32x4_bitmask, i32_const((s.m.reverse_bits() >> 4).into()), i32_and, i32_const(0), i32_ne);
+                w!(self; i32_const(flag), i32_shl, i32_or);
                 self.set(Var::Sticky);
-                w!(self; local_get(k));
-                self.get(Var::Sticky);
-                w!(self; i32_store(arg(offset_of!(Vu, stuck))));
+            }
+            if s.noted {
+                let k = self.note(v, |b| w!(b; i32_const(s.m.into())));
+                if stays != 0 {
+                    w!(self; local_get(k));
+                    self.get(Var::Sticky);
+                    w!(self; i32_store(arg(offset_of!(Vu, stuck))));
+                }
             }
             w!(self; local_get(v));
         }
@@ -1001,7 +1077,7 @@ impl Body {
     }
 
     /// One step, as [`Vu`]'s own `step` does it.
-    fn step(&mut self, o: &Step, sticks: bool, size: usize) -> Result<()> {
+    fn step(&mut self, o: &Step, stays: u8, size: usize) -> Result<()> {
         use ValType::{F32, I32};
         use vu::K::*;
         self.next();
@@ -1036,7 +1112,7 @@ impl Body {
                     Sub | SubL => w!(self; f32x4_sub),
                     _ => w!(self; f32x4_mul),
                 }
-                self.done(o, sticks);
+                self.done(o, stays);
             }
             Madd | Msub | MaddL | MsubL => {
                 self.get(acc);
@@ -1052,7 +1128,7 @@ impl Body {
                 } else {
                     w!(self; f32x4_sub)
                 }
-                self.done(o, sticks);
+                self.done(o, stays);
             }
             Max | Min | MaxL | MinL => {
                 self.get(s);
@@ -1081,7 +1157,7 @@ impl Body {
                 if o.k == OpMsub {
                     w!(self; f32x4_sub);
                 }
-                self.done(o, sticks);
+                self.done(o, stays);
             }
             ToFloat => {
                 self.get(s);
@@ -1299,10 +1375,17 @@ impl Body {
             StatusAnd => flag!(self.status(o.t); i32_const(o.x as i32), i32_and),
             StatusOr => flag!(self.status(o.t); i32_const(o.x as i32), i32_or),
             StickSet => {
-                // (what is noted of the last result is noted once more)
-                let f = self.calls.set_control;
-                w!(self; local_get(VU), i32_const(16), i32_const((o.x << 6) as i32), call(f), i32_const(o.x as i32));
+                w!(self; i32_const(o.x as i32));
                 self.set(Var::Sticky);
+                if o.noted {
+                    // what is noted of the last result is noted once more
+                    let at = offset_of!(Vu, result_at);
+                    let (last, m) = (self.ring(at, 0, 16), self.ring(at, 0, 4));
+                    w!(self; local_get(last), v128_load(arg(offset_of!(Vu, results))));
+                    let v = self.keep(ValType::V128);
+                    let k = self.note(v, |b| w!(b; local_get(m), i32_load(arg(offset_of!(Vu, counted)))));
+                    w!(self; local_get(k), i32_const(o.x as i32), i32_store(arg(offset_of!(Vu, stuck))));
+                }
             }
             Top => flag!(w!(self; local_get(VU), i32_load(at(offset_of!(Vu, top)))); nop),
             Itop => flag!(w!(self; local_get(VU), i32_load(at(offset_of!(Vu, itop)))); nop),
@@ -1548,10 +1631,17 @@ struct Program {
     of: Vec<(u32, u64)>,
     code: Function,
 }
-fn program(micro: &[u8], used: &[bool], start: u32, calls: Calls) -> Result<Program> {
+/// A drawing program's runs of steps.
+struct Runs {
+    start: u32,
+    /// Where each starts, and which can follow it.
+    at: Vec<u32>,
+    blocks: Vec<vu::Block>,
+    next: Vec<Vec<(u32, usize)>>,
+}
+fn runs(micro: &[u8], used: &[bool], start: u32) -> Result<Runs> {
     let words: Vec<u64> = micro.as_chunks().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
-    let lowers = |from: u32, to: u32| words.iter().any(|w| w >> 63 == 0 && (from..=to).contains(&((*w as u32) >> 25)));
-    let (noted, sticks) = (lowers(0x14, 0x1b), lowers(0x14, 0x17));
+    let noted = words.iter().any(|w| w >> 63 == 0 && (0x14..=0x1b).contains(&((*w as u32) >> 25)));
     // every run of steps, by where it starts and what is on its way then
     let mut keys = vec![(start, Pipe::default())];
     let mut known_at = HashMap::from([(keys[0].clone(), 0)]);
@@ -1589,32 +1679,42 @@ fn program(micro: &[u8], used: &[bool], start: u32, calls: Calls) -> Result<Prog
         next.push(ways);
         blocks.push(b);
     }
-    // whose flags are asked for later
-    if !sticks {
-        let mut wanted = vec![0_u8; blocks.len()];
+    Ok(Runs { start, at: keys.into_iter().map(|k| k.0).collect(), blocks, next })
+}
+impl Runs {
+    /// Which flags each run's end and the program's start ask for. `after`: what the program that goes on at an address
+    /// does.
+    fn asked(&self, after: &impl Fn(u32) -> Asked) -> (Vec<Asked>, Asked) {
+        let mut before = vec![Asked::default(); self.blocks.len()];
+        let end = |before: &[Asked], k: usize| match self.blocks[k].end {
+            End::Stop(pc) => after(pc),
+            _ => self.next[k].iter().fold(Asked::default(), |a, (_, n)| a.or(before[*n])),
+        };
         loop {
-            let old = wanted.clone();
-            for k in (0..blocks.len()).rev() {
-                let after = next[k].iter().map(|(_, n)| wanted[*n]).max().unwrap_or(0);
-                wanted[k] = vu::only_seen(&mut blocks[k].steps.clone(), after);
+            let old = before.clone();
+            for k in (0..self.blocks.len()).rev() {
+                before[k] = end(&before, k).before(&mut self.blocks[k].steps.clone(), &mut vec![]);
             }
-            if wanted == old {
+            if before == old {
                 break;
             }
         }
-        for (k, b) in blocks.iter_mut().enumerate() {
-            let after = next[k].iter().map(|(_, n)| wanted[*n]).max().unwrap_or(0);
-            vu::only_seen(&mut b.steps, after);
-        }
+        ((0..self.blocks.len()).map(|k| end(&before, k)).collect(), before[0])
     }
+}
+fn program(micro: &[u8], runs: Runs, asked: &[Asked], calls: Calls) -> Result<Program> {
+    let words: Vec<u64> = micro.as_chunks().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
+    let Runs { start, at, mut blocks, next } = runs;
     let mut b = Body::new(calls, 0);
     let (yes, to) = (b.local(ValType::I32), b.local(ValType::I32));
     let mut parts = Parts::open(&mut b, blocks.len() as u32);
     let mut all = vec![false; words.len()];
-    for (n, block) in blocks.iter().enumerate() {
+    let mut stays = vec![];
+    for (n, block) in blocks.iter_mut().enumerate() {
+        asked[n].before(&mut block.steps, &mut stays);
         parts.start(&mut b, n as u32);
-        all[keys[n].0 as usize..][..block.len as usize].fill(true);
-        for s in &block.steps {
+        all[at[n] as usize..][..block.len as usize].fill(true);
+        for (s, stays) in block.steps.iter().zip(&stays) {
             match s.k {
                 vu::K::JumpIf(how) => {
                     b.get(Var::I(s.s));
@@ -1640,7 +1740,7 @@ fn program(micro: &[u8], used: &[bool], start: u32, calls: Calls) -> Result<Prog
                     b.get(Var::I(s.s));
                     w!(b; local_set(to));
                 }
-                _ => b.step(s, sticks, micro.len())?,
+                _ => b.step(s, *stays, micro.len())?,
             }
         }
         match block.end {
@@ -1708,7 +1808,22 @@ fn programs(ee: &Ee, calls: Calls) -> Vec<Program> {
         starts.dedup();
         starts.retain(|pc| used.get(*pc as usize) == Some(&true));
         // each start for itself: parts of a group are replaced by other groups. What is no start is not always a program
-        all.extend(starts.iter().filter_map(|pc| program(&micro, &used, *pc, calls).ok()));
+        let group: Vec<Runs> = starts.iter().filter_map(|pc| runs(&micro, &used, *pc).ok()).collect();
+        // one may ask for the flags of the one before it
+        let mut firsts: HashMap<u32, Asked> = group.iter().map(|r| (r.start, Asked::default())).collect();
+        loop {
+            let after = |pc: u32| firsts.get(&pc).copied().unwrap_or(Asked::ALL);
+            let new = group.iter().map(|r| (r.start, r.asked(&after).1)).collect();
+            if new == firsts {
+                break;
+            }
+            firsts = new;
+        }
+        let after = |pc: u32| firsts.get(&pc).copied().unwrap_or(Asked::ALL);
+        all.extend(group.into_iter().filter_map(|r| {
+            let asked = r.asked(&after).0;
+            program(&micro, r, &asked, calls).ok()
+        }));
     }
     all
 }

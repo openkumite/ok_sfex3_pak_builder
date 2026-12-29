@@ -50,8 +50,8 @@ impl F4 {
     /// Within what the console can count to.
     #[inline(always)]
     pub fn kept(self) -> Self {
-        // (of a number and no number these take the limit)
-        Self(f32x4_pmin(f32x4_pmax(f32x4_splat(-f32::MAX), self.0), f32x4_splat(f32::MAX)))
+        // (as whole numbers the bits of what is too large are beyond those of the largest number, on either side of zero)
+        Self(u32x4_min(i32x4_min(self.0, f32x4_splat(f32::MAX)), f32x4_splat(-f32::MAX)))
     }
     /// One of its parts, four times.
     #[inline(always)]
@@ -142,7 +142,7 @@ impl F4 {
     /// Within what the console can count to.
     #[inline(always)]
     pub fn kept(self) -> Self {
-        Self::all((-f32::MAX).to_bits()).max(self).min(Self::all(f32::MAX.to_bits()))
+        Self(self.0.map(|v| if v.is_finite() { v } else { f32::MAX.copysign(v) }))
     }
     /// One of its parts, four times.
     #[inline(always)]
