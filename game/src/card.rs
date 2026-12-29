@@ -160,7 +160,8 @@ impl Card {
     }
     fn read(&mut self, ee: &mut Ee, fd: usize, to: u32, len: usize) -> i32 {
         let Some((file, at)) = self.at(fd) else { return NONE };
-        let data = &file[*at..at.saturating_add(len).min(file.len())];
+        // (it may be a shorter one by now: deleted and made anew)
+        let data = file.get(*at..at.saturating_add(len).min(file.len())).unwrap_or_default();
         ee.write(to, data);
         *at += data.len();
         data.len() as i32
@@ -220,5 +221,15 @@ mod tests {
         assert_eq!(c.list("/GAME/?*").unwrap().len(), 3);
         assert_eq!(c.list("/G*").unwrap(), [("GAME".to_string(), None)]);
         assert!(c.list("/NO/*").is_none());
+    }
+
+    #[test]
+    fn an_open_file_may_be_made_anew() {
+        let mut ee = Ee::new(&crate::ee::tests::program()).unwrap();
+        let mut c = Card::default();
+        assert_eq!((c.open("/a", 0x203), c.write(0, &[1; 9])), (0, 9));
+        c.files.clear();
+        assert_eq!(c.open("/a", 0x203), 1);
+        assert_eq!(c.read(&mut ee, 0, 0x10_0000, 4), 0);
     }
 }

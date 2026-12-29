@@ -1030,3 +1030,31 @@ fn names(elf: &[u8]) -> Result<(HashMap<String, u32>, Vec<u32>)> {
     };
     read().filter(|n| !n.0.is_empty()).context("the program has no symbols")
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    /// A program file with one name in it and no code.
+    pub fn program() -> Vec<u8> {
+        let mut f = vec![0; 0x200];
+        let words = [
+            (0, 0x464c_457f_u32),
+            (4, 0x101),
+            (28, 0x40),
+            (0x44, 0x1f0),
+            (0x48, 0x30_6f00),
+            (0x50, 0x10),
+            (32, 0x80),
+            (48, 1),
+            (0x84, 0x7000_0005),
+            (0x90, 0x100),
+            (0x158, 1),
+            (0x15c, 0x180),
+            (0x144, 0x190),
+            (0x188, 0x30_6f00),
+            (0x18c, 6),
+            (0x190, 0x61),
+        ];
+        words.iter().for_each(|(at, v)| f[*at..at + 4].copy_from_slice(&v.to_le_bytes()));
+        f
+    }
+}

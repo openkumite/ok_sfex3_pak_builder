@@ -58,6 +58,10 @@ fuzz_target!(|data: &[u8]| {
             {
                 (ee.r[4][0], ee.r[5][0]) = (0, 0);
             }
+            if function == "sceMcWrite" && how & 0x70 != 0 {
+                // (megabytes, time and again, only take long)
+                ee.r[6][0] &= 0xfff;
+            }
             card.ask(ee, function);
         }
     });
