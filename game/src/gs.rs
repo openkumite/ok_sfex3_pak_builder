@@ -158,6 +158,8 @@ pub struct Gs {
     cache: HashMap<(u64, u64, u64, u64), Kept>,
     /// What the memory holds, by place and size, and its age when that was looked up.
     held: HashMap<u64, (u64, u64)>,
+    /// The parts of pictures that were sent, by where they went: what they held and the memory's age after that.
+    sent: HashMap<[u64; 4], (u64, usize, u64)>,
     /// Shapes and new textures: how much was drawn.
     pub drawn: [u64; 2],
     /// How the next shapes are drawn, until a register changes.
@@ -204,6 +206,7 @@ impl Gs {
             age: 1,
             cache: HashMap::new(),
             held: HashMap::new(),
+            sent: HashMap::new(),
             drawn: [0; 2],
             look: None,
             picture: Picture::default(),
@@ -433,6 +436,26 @@ impl Gs {
             (part(self.moving.buf, 32, 14), part(self.moving.buf, 48, 6), part(self.moving.buf, 56, 6) as u8);
         let (dx, dy) = (part(self.moving.pos, 32, 11), part(self.moving.pos, 48, 11));
         let (w, h) = (part(self.moving.size, 0, 12), part(self.moving.size, 32, 12));
+        // the game sends most of its textures anew for every picture: what is there already need not be written
+        let place = [
+            self.moving.buf,
+            self.moving.pos,
+            self.moving.size,
+            u64::from(self.moving.y) << 32 | u64::from(self.moving.x),
+        ];
+        let (first, count) = pages(base, width, format, dy + h);
+        let held = self.moving.rest.is_empty().then(|| hashed(data));
+        if let (Some(new), Some((old, len, age))) = (held, self.sent.get(&place))
+            && (new, data.len()) == (*old, *len)
+            && w > 0
+            && let Some(points) = points(format, data.len())
+            && (first..first + count).all(|p| self.pages[p & 511] <= *age)
+        {
+            let next = u64::from(self.moving.y) * u64::from(w) + u64::from(self.moving.x) + points as u64;
+            (self.moving.x, self.moving.y) = ((next % u64::from(w)) as u32, ((next / u64::from(w)) as u32).min(h));
+            self.moving.on = self.moving.y < h;
+            return;
+        }
         let bits = match format {
             C32 | Z32 => 32,
             C24 | Z24 => 24,
@@ -441,6 +464,7 @@ impl Gs {
             _ => 4,
         };
         let (mut x, mut y) = (self.moving.x, self.moving.y);
+        let data_len = data.len();
         let joined;
         let data = if self.moving.rest.is_empty() {
             data
@@ -475,7 +499,13 @@ impl Gs {
         if y >= h {
             self.moving.on = false;
         }
-        self.touched(base, width, format, dy + h);
+        self.touch(first, count);
+        if let Some(held) = held {
+            if self.sent.len() >= 4096 {
+                self.sent.clear();
+            }
+            self.sent.insert(place, (held, data_len, self.age));
+        }
     }
 
     /// The colors of a texture with a palette are read when it is set.
@@ -600,6 +630,30 @@ fn mixed(start: u64, words: &[u32]) -> u64 {
         }
     }
     lanes.iter().fold(words.len() as u64, |h, l| (h ^ l).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31))
+}
+
+/// The same of bytes.
+fn hashed(data: &[u8]) -> u64 {
+    let (all, rest) = data.as_chunks::<32>();
+    let mut lanes = [0xcbf2_9ce4_8422_2325, 1, 2, 3];
+    for b in all {
+        for (l, b) in lanes.iter_mut().zip(b.as_chunks::<8>().0) {
+            *l = (*l ^ u64::from_le_bytes(*b)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+        }
+    }
+    let ends = rest.iter().fold(data.len() as u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+    lanes.iter().fold(ends, |h, l| (h ^ l).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31))
+}
+
+/// How many points so many bytes are, if they are whole ones.
+fn points(format: u8, bytes: usize) -> Option<usize> {
+    match format {
+        C32 | Z32 => bytes.is_multiple_of(4).then_some(bytes / 4),
+        C24 | Z24 => bytes.is_multiple_of(3).then_some(bytes / 3),
+        C16 | C16S | Z16 | Z16S => bytes.is_multiple_of(2).then_some(bytes / 2),
+        T8 | T8H => Some(bytes),
+        _ => Some(bytes * 2),
+    }
 }
 
 /// The pages a picture may touch: the first, and how many.
