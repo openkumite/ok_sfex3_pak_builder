@@ -1674,7 +1674,9 @@ struct Runs {
 }
 fn runs(micro: &[u8], used: &[bool], start: u32) -> Result<Runs> {
     let words: Vec<u64> = micro.as_chunks().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
-    let noted = words.iter().any(|w| w >> 63 == 0 && (0x14..=0x1b).contains(&((*w as u32) >> 25)));
+    // (the main processor may ask for the first unit's flags)
+    let noted =
+        micro.len() < 0x4000 || words.iter().any(|w| w >> 63 == 0 && (0x14..=0x1b).contains(&((*w as u32) >> 25)));
     // every run of steps, by where it starts and what is on its way then
     let mut keys = vec![(start, Pipe::default())];
     let mut known_at = HashMap::from([(keys[0].clone(), 0)]);
