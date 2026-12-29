@@ -190,6 +190,8 @@ pub struct Gs {
     /// The last palette, where it came from and its age.
     clut_is: (u64, usize),
     clut_age: u64,
+    /// Palettes that nobody has looked at: they are read when somebody does, or before the memory changes.
+    unread: Vec<u64>,
     moving: Move,
     /// When each page was last written.
     pages: Vec<u64>,
@@ -257,6 +259,7 @@ impl Gs {
             clut_from: [u64::MAX; 2],
             clut_is: (u64::MAX, 0),
             clut_age: 0,
+            unread: vec![],
             moving: Move::default(),
             pages: vec![0; 512],
             age: 1,
@@ -274,7 +277,9 @@ impl Gs {
     }
     /// Whether the memories are alike.
     #[cfg(fuzzing)]
-    pub fn same(&self, other: &Self) -> bool {
+    pub fn same(&mut self, other: &mut Self) -> bool {
+        self.read_cluts();
+        other.read_cluts();
         self.vram == other.vram && self.clut == other.clut
     }
     /// Without what it does only to save time: the memory and the registers stay.
@@ -470,6 +475,7 @@ impl Gs {
             return;
         }
         let (buf, pos, size) = (m.buf, m.pos, m.size);
+        self.read_cluts();
         let part = |v: u64, at: u32, bits: u32| (v >> at) as u32 & ((1 << bits) - 1);
         let (w, h) = (part(size, 0, 12), part(size, 32, 12));
         let (sb, sw, sf) = (part(buf, 0, 14), part(buf, 16, 6), part(buf, 24, 6) as u8);
@@ -516,6 +522,7 @@ impl Gs {
             self.moving.on = self.moving.y < h;
             return;
         }
+        self.read_cluts();
         let bits = match format {
             C32 | Z32 => 32,
             C24 | Z24 => 24,
@@ -638,6 +645,24 @@ impl Gs {
         if !load || !matches!(format, T8 | T4 | T8H | T4HL | T4HH) {
             return;
         }
+        if self.blind {
+            // where it goes, and how much
+            let to = |t: u64| (t >> 56 & 31, matches!((t >> 20 & 0x3f) as u8, T8 | T8H));
+            self.unread.retain(|t| to(*t) != to(tex0));
+            self.unread.push(tex0);
+        } else {
+            self.read_cluts();
+            self.read_clut(tex0);
+        }
+    }
+    fn read_cluts(&mut self) {
+        for tex0 in std::mem::take(&mut self.unread) {
+            self.read_clut(tex0);
+        }
+    }
+    fn read_clut(&mut self, tex0: u64) {
+        let from = tex0 >> 37 & 0x3fff;
+        let format = (tex0 >> 20 & 0x3f) as u8;
         let kind = (tex0 >> 51 & 15) as u8;
         let start = (tex0 >> 56 & 31) as usize * 16;
         let count: u32 = if matches!(format, T8 | T8H) { 256 } else { 16 };
@@ -671,6 +696,7 @@ impl Gs {
 
     /// The texture that this set of registers names.
     pub fn texture(&mut self, c: usize) -> Rc<Texture> {
+        self.read_cluts();
         let tex0 = self.ctx[c].tex0;
         let format = (tex0 >> 20 & 0x3f) as u8;
         let paletted = matches!(format, T8 | T4 | T8H | T4HL | T4HH);

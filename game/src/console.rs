@@ -6,7 +6,7 @@ use crate::{
     gs::Gs,
     picture::Picture,
     spu::Spu,
-    vif::Vif,
+    vif::{Sieve, Vif, pieces},
     vu::{Fast, Vu},
 };
 use anyhow::{Context, Result, bail};
@@ -163,6 +163,14 @@ const CHANNELS: [u32; 10] = [
     0x1000_d400,
 ];
 
+/// What was sent to be drawn.
+enum Sent {
+    /// To the picture's processor.
+    Picture(Vec<u8>),
+    /// To the second vector unit. `light`: without what counts only when its programs run.
+    Vectors { all: Vec<u8>, light: Option<Vec<u8>> },
+}
+
 /// Everything but the processor.
 pub struct Machine {
     disc: Box<dyn Disc>,
@@ -174,7 +182,10 @@ pub struct Machine {
     gif3: Gif,
     channels: [Channel; 10],
     /// What was sent to be drawn and waits until a picture is asked for: by beat, the way it came and the data.
-    later: VecDeque<Vec<(usize, Vec<u8>)>>,
+    later: VecDeque<Vec<Sent>>,
+    sieve: Sieve,
+    /// How much each way's last transfer brought.
+    sizes: [usize; 10],
     dma_control: u32,
     dma_status: u32,
     /// The functions called after a picture and after a transfer: which, and where.
@@ -246,15 +257,18 @@ impl Machine {
         self.gs.blind = !seen;
         (self.vif1.idle, self.vif1.until) = (!seen, until);
         let mut all = self.later.pop_front().unwrap_or_default().into_iter();
-        for (n, data) in all.by_ref() {
-            if n == 1 {
-                self.vif1.feed(&mut self.vu1, Some((&mut self.gif1, &mut self.gs)), data.as_chunks().0)?;
-            } else {
-                self.gif3.feed(&mut self.gs, &data);
+        for sent in all.by_ref() {
+            match &sent {
+                Sent::Picture(data) => self.gif3.feed(&mut self.gs, data),
+                Sent::Vectors { all, light } => {
+                    let data = light.as_ref().filter(|_| !seen).unwrap_or(all);
+                    self.vif1.feed(&mut self.vu1, Some((&mut self.gif1, &mut self.gs)), data.as_chunks().0)?;
+                }
             }
             if until && self.gs.whole.is_some() {
                 // (what is left of this transfer comes before the next ones)
-                self.later.push_front([(1, vec![])].into_iter().chain(all).collect());
+                let rest = Sent::Vectors { all: vec![], light: None };
+                self.later.push_front([rest].into_iter().chain(all).collect());
                 break;
             }
         }
@@ -264,7 +278,8 @@ impl Machine {
     /// Runs a whole transfer.
     fn transfer(&mut self, ee: &mut Ee, n: usize) -> Result<()> {
         let mut c = self.channels.get(n).copied().context("no such transfer")?;
-        let mut data: Vec<u8> = vec![];
+        // (as much as the last one had: growing is copying)
+        let mut data: Vec<u8> = Vec::with_capacity(self.sizes.get(n).copied().unwrap_or(0));
         if c.control >> 2 & 3 == 1 && n != 8 {
             let (mut tag, mut depth) = (c.tag, 0_usize);
             for turn in 0.. {
@@ -276,7 +291,7 @@ impl Machine {
                 let (count, id, at) = ((low & 0xffff) as usize * 16, low >> 28 & 7, (low >> 32) as u32);
                 // only the vector units are given the rest of the tag
                 if n < 2 && c.control >> 6 & 1 == 1 {
-                    data.extend_from_slice(head.get(8..16).context("a bad transfer")?);
+                    data.extend_from_slice(head.last_chunk::<8>().context("a bad transfer")?);
                 }
                 let here = tag.wrapping_add(16);
                 let (from, next) = match id {
@@ -294,7 +309,10 @@ impl Machine {
                     }
                     _ => (here, None),
                 };
-                data.extend_from_slice(ee.bytes(from, count));
+                pieces(&mut data, ee.bytes(from, count));
+                if n == 1 {
+                    self.sieve.sift(&data);
+                }
                 match next {
                     Some(to) if id != 0 && !(low >> 31 & 1 == 1 && c.control >> 7 & 1 == 1) => tag = to,
                     _ => break,
@@ -306,12 +324,21 @@ impl Machine {
         } else {
             data.extend_from_slice(ee.bytes(c.address, c.count as usize * 16));
         }
+        if let Some(size) = self.sizes.get_mut(n) {
+            *size = data.len();
+        }
         match n {
             0 => self.vif0.feed(&mut ee.vu0, None, data.as_chunks().0)?,
             // (nothing of it comes back to the program)
             1 | 2 => {
+                let sent = if n == 1 {
+                    let light = self.sieve.end(&data);
+                    Sent::Vectors { all: data, light }
+                } else {
+                    Sent::Picture(data)
+                };
                 if let Some(now) = self.later.back_mut() {
-                    now.push((n, data));
+                    now.push(sent);
                 }
             }
             8 => ee.write(c.address, &data),
@@ -584,6 +611,8 @@ impl Console {
                 gif3: Gif::default(),
                 channels: [Channel::default(); 10],
                 later: VecDeque::new(),
+                sieve: Sieve::default(),
+                sizes: [0; 10],
                 dma_control: 0,
                 dma_status: 0,
                 beats: vec![],

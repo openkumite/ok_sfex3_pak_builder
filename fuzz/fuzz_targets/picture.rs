@@ -1,5 +1,5 @@
 //! Any lists for the picture's processor. What it remembers to save time (textures that are there already, palettes
-//! that did not change) changes nothing: one that forgets it all the time has the same memory and the same textures.
+//! that did not change, or that nobody looked at yet) changes nothing: one that forgets it all the time has the same memory and the same textures.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use sfex3_fuzz::Input;
@@ -78,6 +78,8 @@ fuzz_target!(|data: &[u8]| {
                 n @ 180..240 => upload(n, d.u8(), d.u8()),
                 n => d.bytes(usize::from(n - 239) * 16).to_vec(),
             };
+            // (and nobody looks at some)
+            one.1.blind = d.u8() % 2 == 1;
             one.0.feed(&mut one.1, &list);
             other.1.forget();
             other.0.feed(&mut other.1, &list);
@@ -85,7 +87,7 @@ fuzz_target!(|data: &[u8]| {
         }
     });
     let (mut one, mut other) = (one.1, other.1);
-    assert!(one.same(&other), "the memory");
+    assert!(one.same(&mut other), "the memory");
     other.forget();
     for c in 0..2 {
         let (a, b) = (one.texture(c), other.texture(c));

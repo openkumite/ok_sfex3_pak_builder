@@ -61,21 +61,13 @@ impl Vif {
         while let Some(code) = all.get(at) {
             let code = u32::from_le_bytes(*code);
             let (imm, num, cmd) = (code & 0xffff, code >> 16 & 0xff, code >> 24 & 0x7f);
+            // (nearly half of the commands do nothing)
+            if cmd == 0 {
+                at += 1;
+                continue;
+            }
             let count = if num == 0 { 256 } else { num };
-            let need = match cmd {
-                0x20 => 1,
-                0x30 | 0x31 => 4,
-                0x4a => count * 2,
-                0x50 | 0x51 => (if imm == 0 { 0x1_0000 } else { imm }) * 4,
-                0x60.. => {
-                    let bits = (32 >> (cmd & 3)) * ((cmd >> 2 & 3) + 1);
-                    let bits = if cmd & 15 == 15 { 16 } else { bits };
-                    let [cl, wl] = self.cycle;
-                    let loads = if wl <= cl || wl == 0 { count } else { cl * (count / wl) + (count % wl).min(cl) };
-                    (loads * bits).div_ceil(32)
-                }
-                _ => 0,
-            } as usize;
+            let need = need(self.cycle, code);
             let Some(body) = all.get(at + 1..at + 1 + need) else {
                 self.waiting = all.get(at..).unwrap_or_default().to_vec();
                 break;
@@ -89,7 +81,7 @@ impl Vif {
                 4 => self.itops = imm & 0x3ff,
                 5 => self.mode = imm & 3,
                 // nothing to wait for: everything is done at once
-                0 | 6 | 7 | 0x10 | 0x11 | 0x13 => {}
+                6 | 7 | 0x10 | 0x11 | 0x13 => {}
                 0x20 => self.mask = word(0),
                 0x30 => self.row = std::array::from_fn(word),
                 0x31 => self.col = std::array::from_fn(word),
@@ -136,8 +128,7 @@ impl Vif {
                         }
                     }
                 }
-                // the half of the memory that the next program is given is filled anew for each: without one, for none
-                0x60.. if self.idle && imm >> 15 == 1 && self.mode != 2 => {}
+                0x60.. if self.idle && passing(code, self.mode) => {}
                 0x60.. => self.unpack(vu, cmd, imm, count, body),
                 _ => bail!("unknown vector transfer {code:08x}"),
             }
@@ -267,6 +258,129 @@ impl Vif {
                 to += cl - wl;
             }
         }
+    }
+}
+
+/// Adds what is mostly short: for that, asking the engine to copy takes longer than the copying.
+#[inline]
+pub fn pieces(to: &mut Vec<u8>, from: &[u8]) {
+    if from.len() > 512 {
+        to.extend_from_slice(from);
+        return;
+    }
+    let (all, rest) = from.as_chunks::<16>();
+    all.iter().for_each(|b| to.extend_from_slice(b));
+    let (all, rest) = rest.as_chunks::<4>();
+    all.iter().for_each(|b| to.extend_from_slice(b));
+    rest.iter().for_each(|b| to.push(*b));
+}
+
+/// How many words follow a command.
+#[inline(always)]
+fn need([cl, wl]: [u32; 2], code: u32) -> usize {
+    let (imm, num, cmd) = (code & 0xffff, code >> 16 & 0xff, code >> 24 & 0x7f);
+    let count = if num == 0 { 256 } else { num };
+    let words = match cmd {
+        0x20 => 1,
+        0x30 | 0x31 => 4,
+        0x4a => count * 2,
+        0x50 | 0x51 => (if imm == 0 { 0x1_0000 } else { imm }) * 4,
+        0x60.. => {
+            let bits = (32 >> (cmd & 3)) * ((cmd >> 2 & 3) + 1);
+            let bits = if cmd & 15 == 15 { 16 } else { bits };
+            let loads = if wl <= cl || wl == 0 { count } else { cl * (count / wl) + (count % wl).min(cl) };
+            (loads * bits).div_ceil(32)
+        }
+        _ => 0,
+    };
+    words as usize
+}
+/// Whether only the next program reads what this command brings: the half of the memory that it is given is filled
+/// anew for each. Without a program it is for none.
+fn passing(code: u32, mode: u32) -> bool {
+    code >> 24 & 0x7f >= 0x60 && code >> 15 & 1 == 1 && mode != 2
+}
+
+/// Takes out of transfers what an idle [`Vif`] would only step over.
+pub struct Sieve {
+    /// Words of a command that goes on in the next transfer.
+    waiting: Vec<u8>,
+    cycle: [u32; 2],
+    mode: u32,
+    /// Of this transfer: what stays, and up to where (in words) it was looked at.
+    left: Vec<u8>,
+    at: usize,
+    /// A mask that no command has asked for yet.
+    mask: Option<[u8; 4]>,
+}
+impl Default for Sieve {
+    fn default() -> Self {
+        let Vif { cycle, mode, .. } = Vif::default();
+        Self { waiting: vec![], cycle, mode, left: vec![], at: 0, mask: None }
+    }
+}
+impl Sieve {
+    /// Looks at what came to a transfer: each part while it is at hand, for later it has to come from far.
+    /// `data`: all of the transfer so far.
+    pub fn sift(&mut self, data: &[u8]) {
+        if self.waiting.is_empty() {
+            self.go_on(data);
+        }
+    }
+    fn go_on(&mut self, data: &[u8]) {
+        let all = data.as_chunks::<4>().0;
+        let mut at = self.at;
+        while let Some(code) = all.get(at) {
+            let code = u32::from_le_bytes(*code);
+            // (more than half of the commands do nothing, or set a mask for the next one)
+            if code >> 24 & 0x7f == 0 {
+                at += 1;
+                continue;
+            }
+            let next = at + 1 + need(self.cycle, code);
+            if next > all.len() {
+                break;
+            }
+            match code >> 24 & 0x7f {
+                0x20 => self.mask = all.get(at + 1).copied(),
+                _ if passing(code, self.mode) => {}
+                cmd => {
+                    match cmd {
+                        1 => self.cycle = [code & 0xff, code >> 8 & 0xff],
+                        5 => self.mode = code & 3,
+                        _ => {}
+                    }
+                    if cmd >= 0x60 {
+                        self.set_mask();
+                    }
+                    pieces(&mut self.left, all.get(at..next).unwrap_or_default().as_flattened());
+                }
+            }
+            at = next;
+        }
+        self.at = at;
+    }
+    fn set_mask(&mut self) {
+        if let Some(mask) = self.mask.take() {
+            self.left.extend_from_slice(&0x2000_0000_u32.to_le_bytes());
+            self.left.extend_from_slice(&mask);
+        }
+    }
+    /// The transfer is whole. What is left of it, unless a command goes on from the last one or in the next one.
+    pub fn end(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        let alone = self.waiting.is_empty();
+        let joined;
+        let all = if alone {
+            data
+        } else {
+            joined = [&std::mem::take(&mut self.waiting), data].concat();
+            &joined[..]
+        };
+        self.go_on(all);
+        self.set_mask();
+        let (left, at) = (std::mem::take(&mut self.left), std::mem::take(&mut self.at) * 4);
+        self.waiting = all.get(at..).unwrap_or_default().to_vec();
+        (alone && self.waiting.is_empty()).then_some(left)
     }
 }
 
