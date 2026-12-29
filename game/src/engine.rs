@@ -185,10 +185,8 @@ impl Fighter {
             v.pos[0] *= part[0];
             v.pos[1] *= part[1];
         }
-        let pixels = |[l, t, r, b]: [f32; 4]| {
-            let at = |v: f32, k: usize| ((v.clamp(0., 1.) - 0.5) * part[k] + 0.5) * size[k];
-            [at(l, 0), at(t, 1), at(r, 0), at(b, 1)]
-        };
+        // the engine cuts in pixels, and `size` is in points
+        let screen = size.map(|v| v * sdk::scale());
         let draws = picture.draws.iter().map(|d| {
             let texture = match &d.texture {
                 Some(t) => {
@@ -201,13 +199,19 @@ impl Fighter {
                 }
                 None => None,
             };
-            Ok(GsDraw { texture, scissor: Some(pixels(d.scissor.unwrap_or([0., 0., 1., 1.]))), ..d.draw })
+            Ok(GsDraw { texture, scissor: Some(cut(d.scissor.unwrap_or([0., 0., 1., 1.]), part, screen)), ..d.draw })
         });
         let draws = draws.collect::<Result<_>>()?;
         ensure!(self.pass.frame_gs(&vertices, &picture.indices, draws, [0.; 3]), TOO_OLD);
         self.shown = Some(picture);
         Ok(())
     }
+}
+
+/// Where a part of the picture is on the screen, whose middle the picture fills as far as `part` says.
+fn cut([l, t, r, b]: [f32; 4], part: [f32; 2], screen: [f32; 2]) -> [f32; 4] {
+    let at = |v: f32, k: usize| ((v.clamp(0., 1.) - 0.5) * part[k] + 0.5) * screen[k];
+    [at(l, 0), at(t, 1), at(r, 0), at(b, 1)]
 }
 
 struct App(Option<Fighter>);
@@ -242,6 +246,15 @@ sdk::game!(App);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_picture_is_in_the_middle_of_the_screen() {
+        // a tablet of 2560 x 1600 pixels
+        let part = [5. / 6., 1.];
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1);
+        assert!(near(cut([0., 0., 1., 1.], part, [2560., 1600.]), [213.33, 0., 2346.67, 1600.]));
+        assert!(near(cut([0.5, 0.25, 2., 0.75], part, [2560., 1600.]), [1280., 400., 2346.67, 1200.]));
+    }
 
     #[test]
     fn pads_have_the_consoles_buttons() {
