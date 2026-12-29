@@ -165,6 +165,27 @@ impl Vif {
             to.copy_from_slice(body);
             return true;
         }
+        // (most by far: rows without a gap, and nothing of what was there stays)
+        let end = at + count as usize * 16;
+        if cl == wl
+            && mix.old == 0
+            && let Some(to) = vu.mem[..vu.size].get_mut(at..end)
+        {
+            let to = to.as_chunks_mut().0;
+            match cmd & 15 {
+                8 => {
+                    fill(to, body, &mix, |b: &[u8; 12]| {
+                        [low(b), u32::from_le_bytes([b[8], b[9], b[10], b[11]]).into()]
+                    });
+                    return true;
+                }
+                4 => {
+                    fill(to, body, &mix, |b: &[u8; 8]| [low(b); 2]);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let place = |k: u32| ((first + k / wl * cl + k % wl) as usize * 16) & (vu.size - 1);
         let to = &mut vu.mem[..];
         match cmd & 15 {
@@ -390,6 +411,23 @@ struct Mix {
     fixed: u128,
 }
 
+/// The first eight bytes as a number.
+fn low(b: &[u8]) -> u64 {
+    b.first_chunk().map_or(0, |b| u64::from_le_bytes(*b))
+}
+/// Rows that follow each other.
+#[inline(always)]
+fn fill<const N: usize>(to: &mut [[u8; 16]], body: &[u8], mix: &Mix, row: impl Fn(&[u8; N]) -> [u64; 2]) {
+    // (in halves: whole ones become multiplications)
+    let halves = |v: u128| [v as u64, (v >> 64) as u64];
+    let (new, fixed) = (halves(mix.new), halves(mix.fixed));
+    for (to, b) in to.iter_mut().zip(body.as_chunks().0) {
+        let [a, b] = row(b);
+        let (l, h) = to.split_at_mut(8);
+        l.copy_from_slice(&(a & new[0] | fixed[0]).to_le_bytes());
+        h.copy_from_slice(&(b & new[1] | fixed[1]).to_le_bytes());
+    }
+}
 fn rows<const N: usize>(
     mem: &mut [u8],
     count: u32,

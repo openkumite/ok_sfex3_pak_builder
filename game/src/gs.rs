@@ -209,6 +209,8 @@ pub struct Gs {
     pub drawn: [u64; 2],
     /// How the next shapes are drawn, until a register changes.
     pub look: Option<Rc<Look>>,
+    /// The last shape was drawn as this look says.
+    pub goes_on: bool,
     /// The picture that is being drawn, and the last whole one.
     pub picture: Picture,
     pub whole: Option<Picture>,
@@ -270,6 +272,7 @@ impl Gs {
             plain: false,
             drawn: [0; 2],
             look: None,
+            goes_on: false,
             picture: Picture::default(),
             whole: None,
             blind: false,
@@ -328,6 +331,7 @@ impl Gs {
     }
     fn look_again(&mut self) {
         self.look = None;
+        self.goes_on = false;
         self.queue.iter_mut().for_each(|c| c.index = None);
     }
 

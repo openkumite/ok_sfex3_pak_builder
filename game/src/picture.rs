@@ -188,14 +188,6 @@ pub struct Corner {
 }
 
 impl Gs {
-    fn look(&mut self) -> Rc<Look> {
-        if let Some(l) = &self.look {
-            return l.clone();
-        }
-        let l = Rc::new(Look::new(self));
-        self.look = Some(l.clone());
-        l
-    }
     /// A shape of one corner, two (`sprite`: a rectangle, else a line) or three.
     pub fn shape(&mut self, need: usize, sprite: bool) {
         if self.blind {
@@ -208,7 +200,11 @@ impl Gs {
             }
             return;
         }
-        let look = self.look();
+        let look = self.look.take().unwrap_or_else(|| Rc::new(Look::new(self)));
+        self.shape_as(&look, need, sprite);
+        self.look = Some(look);
+    }
+    fn shape_as(&mut self, look: &Look, need: usize, sprite: bool) {
         let Some(draw) = &look.draw else {
             // the finished picture is copied on its way to the screen
             self.finish();
@@ -282,8 +278,9 @@ impl Gs {
         }
         let count = to.indices.len() as u32 - first;
         self.drawn[0] += 1;
+        let goes_on = std::mem::replace(&mut self.goes_on, true);
         match to.draws.last_mut() {
-            Some(d) if d.same(draw) => d.draw.count += count,
+            Some(d) if goes_on || d.same(draw) => d.draw.count += count,
             _ => to.draws.push(Draw { draw: GsDraw { first, count, ..draw.draw }, ..draw.clone() }),
         }
     }
@@ -292,6 +289,7 @@ impl Gs {
         if self.picture.page.is_none() {
             return;
         }
+        self.goes_on = false;
         let mut old = std::mem::take(&mut self.picture);
         if old.draws.iter().any(|d| d.dims) {
             let first = |d: &Draw| Draw {
