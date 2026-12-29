@@ -613,14 +613,17 @@ impl Console {
             *ee.fast.get_mut((at.wrapping_sub(ee.base) / 4) as usize).context("a bad translated function")? =
                 [table, part];
         }
-        let mut programs = vec![];
-        for _ in 0..next()? {
-            let (table, start, of) = (next()?, next()?, next()?);
-            let of =
-                (0..of).map(|_| Ok((next()?, u64::from(next()?) | u64::from(next()?) << 32))).collect::<Result<_>>()?;
-            programs.push(Fast { table, start, of });
+        for unit in [&mut ee.vu0, &mut self.machine.vu1] {
+            let mut programs = vec![];
+            for _ in 0..next()? {
+                let (table, start, of) = (next()?, next()?, next()?);
+                let of = (0..of)
+                    .map(|_| Ok((next()?, u64::from(next()?) | u64::from(next()?) << 32)))
+                    .collect::<Result<_>>()?;
+                programs.push(Fast { table, start, of });
+            }
+            unit.fast = programs.into();
         }
-        self.machine.vu1.fast = programs.into();
         Ok(())
     }
     /// The next frames of the sound, `rate` of them a second.
