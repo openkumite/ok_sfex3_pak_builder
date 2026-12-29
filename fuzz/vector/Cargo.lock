@@ -1377,6 +1377,8 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
 version = "52.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a2a3699600ee45b1dc4dc65d8424dd5f1e4ff9fce848b7eab385d27b4ba50dd"
 dependencies = [
  "libc",
  "wasmtime-internal-core",

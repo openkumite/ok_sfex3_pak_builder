@@ -492,6 +492,10 @@ pub(crate) fn block(micro: &[u8], first: u32, pipe: &Pipe, noted: bool) -> Resul
                 if reads(a, dl) {
                     // (only what goes to the upper half's own register, or a turn of two)
                     lower_first = false;
+                    // (what both write is the upper half's)
+                    if da == dl {
+                        l.m &= !a.m;
+                    }
                     steps.push(step(K::Move, OLD, da, 0));
                     // (the same number may be a whole number's, too)
                     if l.s == da && reads(l, da) {
