@@ -625,6 +625,9 @@ impl Ee {
                 let to =
                     crate::fast::call(table, me, self.ram.as_mut_ptr(), self.scratch.as_mut_ptr(), &mut self.vu0, part);
                 pc = to & !3;
+                if let Some(e) = self.vu0.failed.take() {
+                    break Err(e);
+                }
                 plain = to & 2 != 0;
                 left = left.saturating_sub(std::mem::take(&mut self.ran));
                 if left == 0 {

@@ -189,6 +189,8 @@ pub struct Vu {
     pub fast: Rc<Vec<Fast>>,
     /// The drawing lists that the program kicked off.
     pub kicks: Vec<u8>,
+    /// What went wrong in a program that translated code started.
+    pub failed: Option<anyhow::Error>,
 }
 
 /// A translated program: its place in the module's table, its start, and what it was made of.
@@ -697,6 +699,7 @@ impl Vu {
             yes: false,
             to: 0,
             kicks: vec![],
+            failed: None,
         }
     }
     pub fn vf_bits(&self, n: usize) -> u128 {

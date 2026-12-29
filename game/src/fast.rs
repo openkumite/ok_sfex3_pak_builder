@@ -33,3 +33,11 @@ extern "C" fn fast_set_control(vu: *mut Vu, n: u32, v: u32) {
     // SAFETY: as above
     unsafe { &mut *vu }.set_control(n as usize, v);
 }
+#[unsafe(no_mangle)]
+extern "C" fn fast_micro(vu: *mut Vu, at: u32) {
+    // SAFETY: as above
+    let vu = unsafe { &mut *vu };
+    if let Err(e) = vu.start(at) {
+        vu.failed = Some(e);
+    }
+}

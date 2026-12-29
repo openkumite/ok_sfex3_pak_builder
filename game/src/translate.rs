@@ -71,6 +71,7 @@ fn four(v: f32) -> i128 {
 /// The functions in the module that translated code calls.
 #[derive(Clone, Copy)]
 struct Calls {
+    micro: u32,
     kick: u32,
     control: u32,
     set_control: u32,
@@ -257,6 +258,22 @@ impl Body {
         w!(self; if_(BlockType::Empty), local_get(to), return_, end);
         self.load_all(&all);
         self.clean.clear();
+    }
+
+    /// The vector unit runs one of its own programs.
+    fn micro(&mut self, w: u32) {
+        let its = |v: &Var| v.place().0 == VU;
+        let all: Vec<Var> = self.known.iter().map(|v| v.0).filter(its).collect();
+        let changed: Vec<Var> = self.known.iter().filter(|v| v.1).map(|v| v.0).filter(its).collect();
+        self.store_all(&changed);
+        w!(self; local_get(VU));
+        match w & 63 {
+            56 => w!(self; i32_const((w >> 6 & 0x7fff) as i32)),
+            _ => self.get(Var::I((w >> 11 & 15) as u8)),
+        }
+        let f = self.calls.micro;
+        w!(self; call(f));
+        self.load_all(&all);
     }
 
     /// The code with what goes around it: all variables come from memory, and the changed ones go back.
@@ -828,7 +845,8 @@ impl Body {
             }
             Cop2 => {
                 if matches!(i as u32 & 63, 56 | 57) {
-                    return Ok(false);
+                    self.micro(i as u32);
+                    return Ok(true);
                 }
                 let Some(step) = vu::macro_step(i as u32)? else { return Ok(true) };
                 // (this unit's memory is not at hand)
@@ -1832,12 +1850,16 @@ fn programs(ee: &Ee, calls: Calls) -> Vec<Program> {
 pub fn translate(logic: &[u8], ee: &Ee) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut module = Module::read(logic)?;
     let calls = Calls {
+        micro: module.export("fast_micro")?,
         kick: module.export("fast_kick")?,
         control: module.export("fast_control")?,
         set_control: module.export("fast_set_control")?,
     };
     let end = ee.base + ee.code.len() as u32 * 4;
-    let mut starts: Vec<u32> = ee.functions.iter().copied().filter(|a| (ee.base..end).contains(a)).collect();
+    // (some written by hand are not marked as functions, but they are called)
+    let called = ee.code.iter().filter(|o| o.k == ee::K::Jal).map(|o| o.i as u32);
+    let mut starts: Vec<u32> =
+        ee.functions.iter().copied().chain(called).filter(|a| (ee.base..end).contains(a)).collect();
     starts.sort_unstable();
     starts.dedup();
     let (mut list, mut count) = (vec![], 0);
