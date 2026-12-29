@@ -302,63 +302,71 @@ fn passing(code: u32, mode: u32) -> bool {
 }
 
 /// Takes out of transfers what an idle [`Vif`] would only step over.
+#[derive(Clone)]
 pub struct Sieve {
-    /// Words of a command that goes on in the next transfer.
-    waiting: Vec<u8>,
     cycle: [u32; 2],
     mode: u32,
-    /// Of this transfer: what stays, and up to where (in words) it was looked at.
-    left: Vec<u8>,
-    at: usize,
+    /// Words of the last command that are still to come, and what to do with them.
+    owed: usize,
+    with: With,
     /// A mask that no command has asked for yet.
     mask: Option<[u8; 4]>,
+    /// What stays of this transfer.
+    left: Vec<u8>,
+    /// This transfer began with a command.
+    alone: bool,
+}
+#[derive(Clone, Copy)]
+enum With {
+    Drop,
+    Keep,
+    Mask,
 }
 impl Default for Sieve {
     fn default() -> Self {
         let Vif { cycle, mode, .. } = Vif::default();
-        Self { waiting: vec![], cycle, mode, left: vec![], at: 0, mask: None }
+        Self { cycle, mode, owed: 0, with: With::Drop, mask: None, left: vec![], alone: true }
     }
 }
 impl Sieve {
-    /// Looks at what came to a transfer: each part while it is at hand, for later it has to come from far.
-    /// `data`: all of the transfer so far.
-    pub fn sift(&mut self, data: &[u8]) {
-        if self.waiting.is_empty() {
-            self.go_on(data);
-        }
-    }
-    fn go_on(&mut self, data: &[u8]) {
-        let all = data.as_chunks::<4>().0;
-        let mut at = self.at;
-        while let Some(code) = all.get(at) {
-            let code = u32::from_le_bytes(*code);
+    /// The next part of a transfer.
+    pub fn part(&mut self, data: &[u8]) {
+        let mut all = data.as_chunks::<4>().0;
+        loop {
+            if self.owed > 0 {
+                let (now, rest) = all.split_at(self.owed.min(all.len()));
+                match self.with {
+                    With::Drop => {}
+                    With::Keep => pieces(&mut self.left, now.as_flattened()),
+                    With::Mask => self.mask = now.first().copied().or(self.mask),
+                }
+                all = rest;
+                self.owed -= now.len();
+            }
+            let Some((code, rest)) = all.split_first() else { return };
+            all = rest;
+            let (code, bytes) = (u32::from_le_bytes(*code), code);
+            let cmd = code >> 24 & 0x7f;
             // (more than half of the commands do nothing, or set a mask for the next one)
-            if code >> 24 & 0x7f == 0 {
-                at += 1;
+            if cmd == 0 {
                 continue;
             }
-            let next = at + 1 + need(self.cycle, code);
-            if next > all.len() {
-                break;
-            }
-            match code >> 24 & 0x7f {
-                0x20 => self.mask = all.get(at + 1).copied(),
-                _ if passing(code, self.mode) => {}
-                cmd => {
+            self.owed = need(self.cycle, code);
+            self.with = match cmd {
+                0x20 => With::Mask,
+                _ if passing(code, self.mode) => With::Drop,
+                _ => {
                     match cmd {
                         1 => self.cycle = [code & 0xff, code >> 8 & 0xff],
                         5 => self.mode = code & 3,
+                        0x60.. => self.set_mask(),
                         _ => {}
                     }
-                    if cmd >= 0x60 {
-                        self.set_mask();
-                    }
-                    pieces(&mut self.left, all.get(at..next).unwrap_or_default().as_flattened());
+                    self.left.extend_from_slice(bytes);
+                    With::Keep
                 }
-            }
-            at = next;
+            };
         }
-        self.at = at;
     }
     fn set_mask(&mut self) {
         if let Some(mask) = self.mask.take() {
@@ -367,20 +375,11 @@ impl Sieve {
         }
     }
     /// The transfer is whole. What is left of it, unless a command goes on from the last one or in the next one.
-    pub fn end(&mut self, data: &[u8]) -> Option<Vec<u8>> {
-        let alone = self.waiting.is_empty();
-        let joined;
-        let all = if alone {
-            data
-        } else {
-            joined = [&std::mem::take(&mut self.waiting), data].concat();
-            &joined[..]
-        };
-        self.go_on(all);
+    pub fn end(&mut self) -> Option<Vec<u8>> {
         self.set_mask();
-        let (left, at) = (std::mem::take(&mut self.left), std::mem::take(&mut self.at) * 4);
-        self.waiting = all.get(at..).unwrap_or_default().to_vec();
-        (alone && self.waiting.is_empty()).then_some(left)
+        let left = std::mem::take(&mut self.left);
+        let alone = std::mem::replace(&mut self.alone, self.owed == 0);
+        (alone && self.alone).then_some(left)
     }
 }
 

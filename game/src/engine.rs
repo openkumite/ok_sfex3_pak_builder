@@ -1,7 +1,7 @@
 //! The engine's side: shows the pictures, plays the sound, and gives the program the players' pads and a memory card.
 use crate::{
     card::Card,
-    console::{Console, Disc},
+    console::{Console, Disc, SEEN},
     picture::Picture,
 };
 use anyhow::{Context, Result, ensure};
@@ -118,6 +118,9 @@ struct Fighter {
     crossed: [bool; 4],
     shakes: [[u8; 2]; 4],
     shared: bool,
+    /// Beats since the last picture, and how many there were before each of the last ones.
+    beats: usize,
+    before: [usize; 4],
     /// Beats left of the press that pauses a fight nobody looks at.
     pause: u8,
 }
@@ -139,6 +142,8 @@ impl Fighter {
             crossed: [false; 4],
             shakes: [[0; 2]; 4],
             shared: false,
+            beats: 0,
+            before: [0; 4],
             pause: 0,
         })
     }
@@ -174,6 +179,9 @@ impl Fighter {
         for (joined, pad) in self.joined.iter_mut().zip(&pads[2..]) {
             *joined |= *pad != 0;
         }
+        // an engine that is behind runs as many beats before each picture: all but the last ones stay unseen
+        self.beats += 1;
+        self.console.machine.dark = self.before.iter().all(|n| self.beats + SEEN <= *n);
         let there = [true, true, self.joined[0], self.joined[1]];
         self.console.beat(std::array::from_fn(|p| there[p].then_some(pads[p])))?;
 
@@ -201,6 +209,8 @@ impl Fighter {
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
         let resized = self.pass.size().map(|v| v as f32) != size;
         self.pass.resize(size[0] as u32, size[1] as u32);
+        self.before.rotate_left(1);
+        self.before[3] = std::mem::take(&mut self.beats);
         let new = self.console.picture()?;
         if new.is_none() && !resized {
             return Ok(());

@@ -47,8 +47,10 @@ fuzz_target!(|data: &[u8]| {
         (vif.idle, gs.blind) = (true, true);
         let good = [a, b].iter().all(|p| {
             // (whole, or as it came in two parts)
-            sieve.sift(p.get(..usize::from(half)).unwrap_or_default().as_flattened());
-            let light = sieve.end(p.as_flattened()).filter(|_| sift);
+            let (start, rest) = p.split_at(usize::from(half).min(p.len()));
+            sieve.part(start.as_flattened());
+            sieve.part(rest.as_flattened());
+            let light = sieve.end().filter(|_| sift);
             vif.feed(&mut vu, Some((&mut gif, &mut gs)), light.as_ref().map_or(p, |l| l.as_chunks().0)).is_ok()
         });
         (good, vu.mem, vu.micro, gs)
