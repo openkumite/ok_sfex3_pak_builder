@@ -170,7 +170,6 @@ fn main() -> anyhow::Result<()> {
     let (mut start, mut steps) = (Instant::now(), 0);
     let mut sound = vec![];
     for beat in 0..args[3].parse()? {
-        c.machine.gs.blind = env("FAST").is_some() && beat % every + 4 < every;
         let now = presses.iter().filter(|(at, _)| (*at..at + 5).contains(&beat));
         let held = |p| now.clone().filter_map(|(_, v)| v.get(p)).fold(0, |h, v| h | v);
         if let Err(e) = c.beat([0, 1, 2, 3].map(|p| (since[p] <= beat).then(|| held(p)))) {
@@ -181,11 +180,16 @@ fn main() -> anyhow::Result<()> {
         sound.resize(from + 800, [0.; 2]);
         c.sound(48_000, &mut sound[from..]);
         if beat % every < every - 1 {
+            // (drawn all the same)
+            if env("FAST").is_none() {
+                c.picture()?;
+            }
             continue;
         }
+        let picture = c.picture()?;
         let took = start.elapsed().as_secs_f64() * 1000. / f64::from(every);
         print!("beat {beat}: {took:.2} ms, {} instructions", (c.ee.steps - steps) / u64::from(every));
-        if let Some(p) = &c.machine.gs.whole {
+        if let Some(p) = &picture {
             let new = c.machine.gs.drawn[1];
             print!(", {new} new textures, {} draws, {} triangles", p.draws.len(), p.indices.len() / 3);
             let file = std::fs::File::create(format!("{}/{beat:05}.png", args[4]))?;

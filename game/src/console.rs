@@ -4,11 +4,13 @@ use crate::{
     ee::{Ee, Host, Then},
     gif::Gif,
     gs::Gs,
+    picture::Picture,
     spu::Spu,
     vif::Vif,
     vu::{Fast, Vu},
 };
 use anyhow::{Context, Result, bail};
+use std::collections::VecDeque;
 
 /// The console's buttons, as the pad sends them.
 pub mod pad {
@@ -171,6 +173,8 @@ pub struct Machine {
     gif1: Gif,
     gif3: Gif,
     channels: [Channel; 10],
+    /// What was sent to be drawn and waits until a picture is asked for: by beat, the way it came and the data.
+    later: VecDeque<Vec<(usize, Vec<u8>)>>,
     dma_control: u32,
     dma_status: u32,
     /// The functions called after a picture and after a transfer: which, and where.
@@ -236,6 +240,27 @@ impl Machine {
         self.spu.ask(part, cmd, data, &*self.disc)
     }
 
+    /// Draws what the first beat that waits has sent. `seen`: else only the textures and the vector unit's memory are
+    /// kept up to date. `until`: only until a picture is whole; the rest waits on.
+    fn catch_up(&mut self, seen: bool, until: bool) -> Result<()> {
+        self.gs.blind = !seen;
+        (self.vif1.idle, self.vif1.until) = (!seen, until);
+        let mut all = self.later.pop_front().unwrap_or_default().into_iter();
+        for (n, data) in all.by_ref() {
+            if n == 1 {
+                self.vif1.feed(&mut self.vu1, Some((&mut self.gif1, &mut self.gs)), data.as_chunks().0)?;
+            } else {
+                self.gif3.feed(&mut self.gs, &data);
+            }
+            if until && self.gs.whole.is_some() {
+                // (what is left of this transfer comes before the next ones)
+                self.later.push_front([(1, vec![])].into_iter().chain(all).collect());
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs a whole transfer.
     fn transfer(&mut self, ee: &mut Ee, n: usize) -> Result<()> {
         let mut c = self.channels.get(n).copied().context("no such transfer")?;
@@ -284,8 +309,12 @@ impl Machine {
         }
         match n {
             0 => self.vif0.feed(&mut ee.vu0, None, data.as_chunks().0)?,
-            1 => self.vif1.feed(&mut self.vu1, Some((&mut self.gif1, &mut self.gs)), data.as_chunks().0)?,
-            2 => self.gif3.feed(&mut self.gs, &data),
+            // (nothing of it comes back to the program)
+            1 | 2 => {
+                if let Some(now) = self.later.back_mut() {
+                    now.push((n, data));
+                }
+            }
             8 => ee.write(c.address, &data),
             9 => ee.write(0x7000_0000 | c.scratch & 0x3fff, &data),
             _ => {}
@@ -539,6 +568,9 @@ pub fn load(program: &[u8]) -> Result<Ee> {
     }
     Ok(ee)
 }
+/// A picture is sent within so many beats.
+const SEEN: usize = 2;
+
 impl Console {
     pub fn new(program: &[u8], disc: Box<dyn Disc>) -> Result<Self> {
         Ok(Self {
@@ -552,6 +584,7 @@ impl Console {
                 gif1: Gif::default(),
                 gif3: Gif::default(),
                 channels: [Channel::default(); 10],
+                later: VecDeque::new(),
                 dma_control: 0,
                 dma_status: 0,
                 beats: vec![],
@@ -599,10 +632,28 @@ impl Console {
         let Self { ee, machine } = self;
         machine.pads = pads;
         machine.field = !machine.field;
+        // (pictures nobody asked for, but the last beats of the one to come)
+        while machine.later.len() >= SEEN {
+            machine.catch_up(false, false)?;
+        }
+        machine.later.push_back(vec![]);
         machine.spu.beat(&*machine.disc);
         for f in machine.beats.clone() {
             ee.interrupt(machine, f, &[2])?;
         }
         ee.run(machine)
+    }
+    /// The last whole picture, if there is a new one.
+    pub fn picture(&mut self) -> Result<Option<Picture>> {
+        let m = &mut self.machine;
+        while m.later.len() > 1 {
+            m.catch_up(true, false)?;
+        }
+        // the last beat's own picture is whole with the next beat; what it begins with ends the one before
+        let before = m.gs.whole.take();
+        if !m.later.is_empty() {
+            m.catch_up(true, true)?;
+        }
+        Ok(m.gs.whole.take().or(before))
     }
 }

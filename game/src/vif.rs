@@ -17,6 +17,10 @@ pub struct Vif {
     tops: u32,
     second: bool,
     itops: u32,
+    /// The programs do not run: nobody sees what they draw.
+    pub idle: bool,
+    /// Stops where a picture is whole; the rest waits.
+    pub until: bool,
     /// How many programs ran.
     pub runs: u64,
 }
@@ -36,6 +40,8 @@ impl Default for Vif {
             tops: 0,
             second: false,
             itops: 0,
+            idle: false,
+            until: false,
             runs: 0,
         }
     }
@@ -93,6 +99,9 @@ impl Vif {
                     self.second = !self.second;
                     self.tops = if self.second { self.base + self.offset } else { self.base };
                     self.runs += 1;
+                    if self.idle {
+                        continue;
+                    }
                     if cmd == 0x17 {
                         vu.go_on()?
                     } else {
@@ -102,6 +111,10 @@ impl Vif {
                         gif.feed(gs, &vu.kicks);
                     }
                     vu.kicks.clear();
+                    if self.until && gs.as_ref().is_some_and(|g| g.1.whole.is_some()) {
+                        self.waiting = all.get(at..).unwrap_or_default().to_vec();
+                        break;
+                    }
                 }
                 0x4a => {
                     let from = imm as usize * 8;
@@ -117,6 +130,10 @@ impl Vif {
                 0x50 | 0x51 => {
                     if let Some((gif, gs)) = &mut gs {
                         gif.feed(gs, body.as_flattened());
+                        if self.until && gs.whole.is_some() {
+                            self.waiting = all.get(at..).unwrap_or_default().to_vec();
+                            break;
+                        }
                     }
                 }
                 0x60.. => self.unpack(vu, cmd, imm, count, body),

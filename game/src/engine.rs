@@ -173,7 +173,7 @@ impl Fighter {
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
         let resized = self.pass.size().map(|v| v as f32) != size;
         self.pass.resize(size[0] as u32, size[1] as u32);
-        let new = self.console.machine.gs.whole.take();
+        let new = self.console.picture()?;
         if new.is_none() && !resized {
             return Ok(());
         }
