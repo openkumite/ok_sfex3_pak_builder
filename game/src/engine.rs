@@ -181,9 +181,9 @@ impl Fighter {
         }
         // an engine that is behind runs as many beats before each picture: all but the last ones stay unseen
         self.beats += 1;
-        self.console.machine.dark = self.before.iter().all(|n| self.beats + SEEN <= *n);
+        let dark = self.before.iter().all(|n| self.beats + SEEN <= *n);
         let there = [true, true, self.joined[0], self.joined[1]];
-        self.console.beat(std::array::from_fn(|p| there[p].then_some(pads[p])))?;
+        self.console.beat(std::array::from_fn(|p| there[p].then_some(pads[p])), dark)?;
 
         let mut sound = vec![[0.; 2]; self.stream.wanted.min(9600) as usize];
         self.console.sound(self.stream.rate.max(1), &mut sound);

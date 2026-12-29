@@ -185,9 +185,11 @@ pub struct Machine {
     channels: [Channel; 10],
     /// What was sent to be drawn and waits until a picture is asked for: by beat, the way it came and the data.
     later: VecDeque<Vec<Sent>>,
+    /// How many beats ago the last dark one was.
+    lit: usize,
     sieve: Sieve,
-    /// This beat is not one of the last [`SEEN`] before a picture is asked for.
-    pub dark: bool,
+    /// Nobody will see this beat.
+    dark: bool,
     /// How much each way's last transfer brought.
     sizes: [usize; 10],
     dma_control: u32,
@@ -636,6 +638,7 @@ impl Console {
                 gif3: Gif::default(),
                 channels: [Channel::default(); 10],
                 later: VecDeque::new(),
+                lit: SEEN,
                 sieve: Sieve::default(),
                 dark: false,
                 sizes: [0; 10],
@@ -684,9 +687,10 @@ impl Console {
     pub fn sound(&mut self, rate: u32, out: &mut [[f32; 2]]) {
         self.machine.spu.mix(rate, &*self.machine.disc, out);
     }
-    /// A sixtieth of a second.
-    pub fn beat(&mut self, pads: [Option<u16>; 4]) -> Result<()> {
+    /// A sixtieth of a second. `dark`: it is not one of the last [`SEEN`] before a picture is asked for.
+    pub fn beat(&mut self, pads: [Option<u16>; 4], dark: bool) -> Result<()> {
         let Self { ee, machine } = self;
+        (machine.dark, ee.dark) = (dark, dark.into());
         machine.pads = pads;
         machine.field = !machine.field;
         // (pictures nobody asked for, but the last beats of the one to come)
@@ -694,6 +698,7 @@ impl Console {
             machine.catch_up(false, false)?;
         }
         machine.later.push_back(vec![]);
+        machine.lit = if dark { 0 } else { machine.lit.saturating_add(1) };
         machine.spu.beat(&*machine.disc);
         for f in machine.beats.clone() {
             ee.interrupt(machine, f, &[2])?;
@@ -704,7 +709,7 @@ impl Console {
     pub fn picture(&mut self) -> Result<Option<Picture>> {
         let m = &mut self.machine;
         // (one of them came sooner than expected: the next picture shows it)
-        if m.later.iter().flatten().any(|s| matches!(s, Sent::Dark(_))) {
+        if m.lit < SEEN {
             return Ok(None);
         }
         while m.later.len() > 1 {

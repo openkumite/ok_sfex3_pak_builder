@@ -19,6 +19,15 @@ const MEM: u32 = 1;
 const SCRATCH: u32 = 2;
 const VU: u32 = 3;
 const PART: u32 = 4;
+/// These only build what is drawn: skin, body parts, the stage's parts, shadows. A beat that nobody will see goes
+/// without them, and the game goes on just the same: its memory stays alike but for the lists that they build.
+const ONLY_SEEN: [&str; 5] = [
+    "createSkinning__FP4_PLWP6_PLMDL",
+    "plTrans__FP4_PLWP4_PPW",
+    "drawExPrts__FP4_PLWP4_PPW",
+    "JStgTrans__FP5STG_Wi",
+    "kage_trans_parts__FP4_PLWP4_PPWUsP6_PLMDL",
+];
 /// Larger functions take the engine too long.
 const LARGEST: usize = 5000;
 
@@ -1516,6 +1525,16 @@ fn write_function(
     let mut parts = Parts::open(&mut body, list.len() as u32);
     for (n, first) in list.iter().enumerate() {
         parts.start(&mut body, n as u32);
+        if n == 0 && ONLY_SEEN.iter().any(|name| ee.names.get(*name) == Some(&from)) {
+            // back at once
+            let b = &mut body;
+            w!(b; local_get(EE), i32_load(arg(offset_of!(Ee, dark))));
+            b.begin(BlockType::Empty);
+            b.word(31);
+            w!(b; i32_const(1), i32_or);
+            b.leave();
+            b.end();
+        }
         let mut done = 0;
         let mut k = *first;
         loop {

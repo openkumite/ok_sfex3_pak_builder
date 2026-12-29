@@ -172,7 +172,7 @@ fn main() -> anyhow::Result<()> {
     for beat in 0..args[3].parse()? {
         let now = presses.iter().filter(|(at, _)| (*at..at + 5).contains(&beat));
         let held = |p| now.clone().filter_map(|(_, v)| v.get(p)).fold(0, |h, v| h | v);
-        if let Err(e) = c.beat([0, 1, 2, 3].map(|p| (since[p] <= beat).then(|| held(p)))) {
+        if let Err(e) = c.beat([0, 1, 2, 3].map(|p| (since[p] <= beat).then(|| held(p))), false) {
             println!("beat {beat}: {e:#}");
             break;
         }

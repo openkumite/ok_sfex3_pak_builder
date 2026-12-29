@@ -392,7 +392,7 @@ pub fn kept(v: f32) -> u32 {
     }
 }
 
-/// Translated code reaches the first part by its place, up to `irq` ([`crate::translate`]).
+/// Translated code reaches the first part by its place, up to `dark` ([`crate::translate`]).
 #[repr(C)]
 pub struct Ee {
     pub r: [[u64; 2]; 32],
@@ -405,6 +405,8 @@ pub struct Ee {
     pub ran: u64,
     /// The host has something for [`Host::interrupts`]: 1.
     pub irq: u32,
+    /// Nobody will see this beat: translated code does not build the figures and the stage.
+    pub dark: u32,
     sa: u32,
     pub pc: u32,
     pub ram: Vec<u8>,
@@ -497,6 +499,7 @@ impl Ee {
             cond: 0,
             ran: 0,
             irq: 0,
+            dark: 0,
             pc: word(24)?,
             vu0: Vu::new(0x1000),
             code,
