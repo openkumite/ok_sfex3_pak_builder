@@ -182,11 +182,24 @@ pub fn expand(c: u32, texa: u64) -> u32 {
     (c & 0x1f) << 3 | (c & 0x3e0) << 6 | (c & 0x7c00) << 9 | a << 24
 }
 
+impl Default for Gs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Gs {
     pub fn new() -> Self {
+        Self::with(Order::new())
+    }
+    /// As new, with the tables of an old one: making them takes long.
+    #[cfg(fuzzing)]
+    pub fn again(self) -> Self {
+        Self::with(self.order)
+    }
+    fn with(order: Order) -> Self {
         Self {
             vram: vec![0; WORDS],
-            order: Order::new(),
+            order,
             ctx: [Context::default(); 2],
             prim: 0,
             prmode: 0,
@@ -213,6 +226,21 @@ impl Gs {
             whole: None,
             blind: false,
         }
+    }
+    /// Whether the memories are alike.
+    #[cfg(fuzzing)]
+    pub fn same(&self, other: &Self) -> bool {
+        self.vram == other.vram && self.clut == other.clut
+    }
+    /// Without what it remembers only to save time: the memory and the registers stay.
+    #[cfg(fuzzing)]
+    pub fn forget(&mut self) {
+        self.sent.clear();
+        self.held.clear();
+        self.cache.clear();
+        self.clut_is = (u64::MAX, 0);
+        self.look = None;
+        self.queue.iter_mut().for_each(|c| c.index = None);
     }
     pub fn start_list(&mut self) {
         self.now.q = 1.;
@@ -369,7 +397,7 @@ impl Gs {
         let page = (y >> h) * across + (x >> w);
         let place = usize::from(table[(((y & ((1 << h) - 1)) << w) + (x & ((1 << w) - 1))) as usize]);
         // the base counts in blocks of 256 bytes
-        (base as usize * (per / 32) + page as usize * per + place) & (WORDS * per / 2048 - 1)
+        (base as usize * (per / 32) + page as usize * per + place) & (WORDS / 2048 * per - 1)
     }
     /// Base in blocks, width in 64 points.
     pub fn read(&self, base: u32, width: u32, format: u8, x: u32, y: u32) -> u32 {

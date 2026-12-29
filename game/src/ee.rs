@@ -560,7 +560,7 @@ impl Ee {
         } else {
             (&self.ram[..RAM], at as usize & (RAM - 1))
         };
-        &m[at..(at + len).min(m.len())]
+        &m[at..at.saturating_add(len).min(m.len())]
     }
     pub fn write(&mut self, at: u32, data: &[u8]) {
         let (m, at) = if at >> 28 == 7 || at >> 31 == 1 {

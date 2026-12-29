@@ -1,0 +1,26 @@
+[package]
+name = "sfex3-fuzz-vector"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+# (its own workspace: with the engine's compiler, and not the fuzzer's flags)
+[workspace]
+members = ["guest"]
+
+[dependencies]
+anyhow = "1"
+sfex3_pak = { path = "../../game", features = ["translate"] }
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation", "anyhow"] }
+
+[profile.release]
+debug = 1
+
+# the part that runs in the engine: as the pak's logic is built
+[profile.guest]
+inherits = "release"
+debug = 0
+lto = "fat"
+codegen-units = 1
+strip = true

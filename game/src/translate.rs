@@ -878,7 +878,8 @@ struct Asked {
     stay: u8,
 }
 impl Asked {
-    const ALL: Self = Self { last: 5, stay: 0xb };
+    /// (results only change three of the six that stay, but a program sets all)
+    const ALL: Self = Self { last: 5, stay: 0x3f };
     fn or(self, o: Self) -> Self {
         Self { last: self.last.max(o.last), stay: self.stay | o.stay }
     }
@@ -1023,11 +1024,6 @@ impl Body {
     }
     /// The result on the stack goes to the step's register, and the flags that are asked for later to theirs.
     fn done(&mut self, s: &Step, stays: u8) {
-        if s.d == vu::ACC && !s.noted && stays == 0 {
-            // (what is added to it is kept in the end)
-            self.put(s.d, s.m);
-            return;
-        }
         self.four_kept();
         if s.noted || stays != 0 {
             let v = self.keep(ValType::V128);
@@ -1793,6 +1789,33 @@ fn program(micro: &[u8], runs: Runs, asked: &[Asked], calls: Calls) -> Result<Pr
     Ok(Program { start, of, code: b.finish() })
 }
 
+/// The programs that are in the memory together. `starts`: where one may start.
+fn group(micro: &[u8], used: &[bool], mut starts: Vec<u32>, calls: Calls) -> Vec<Program> {
+    starts.sort_unstable();
+    starts.dedup();
+    starts.retain(|pc| used.get(*pc as usize) == Some(&true));
+    // each start for itself: parts of a group are replaced by other groups. What is no start is not always a program
+    let group: Vec<Runs> = starts.iter().filter_map(|pc| runs(micro, used, *pc).ok()).collect();
+    // one may ask for the flags of the one before it
+    let mut firsts: HashMap<u32, Asked> = group.iter().map(|r| (r.start, Asked::default())).collect();
+    loop {
+        let after = |pc: u32| firsts.get(&pc).copied().unwrap_or(Asked::ALL);
+        let new = group.iter().map(|r| (r.start, r.asked(&after).1)).collect();
+        if new == firsts {
+            break;
+        }
+        firsts = new;
+    }
+    let after = |pc: u32| firsts.get(&pc).copied().unwrap_or(Asked::ALL);
+    group
+        .into_iter()
+        .filter_map(|r| {
+            let asked = r.asked(&after).0;
+            program(micro, r, &asked, calls).ok()
+        })
+        .collect()
+}
+
 /// The drawing programs in the program's data: each is a list of transfers to the second vector unit.
 fn programs(ee: &Ee, calls: Calls) -> Vec<Program> {
     let mut all = vec![];
@@ -1822,26 +1845,7 @@ fn programs(ee: &Ee, calls: Calls) -> Vec<Program> {
                 at += count as u32 * 8;
             }
         }
-        starts.sort_unstable();
-        starts.dedup();
-        starts.retain(|pc| used.get(*pc as usize) == Some(&true));
-        // each start for itself: parts of a group are replaced by other groups. What is no start is not always a program
-        let group: Vec<Runs> = starts.iter().filter_map(|pc| runs(&micro, &used, *pc).ok()).collect();
-        // one may ask for the flags of the one before it
-        let mut firsts: HashMap<u32, Asked> = group.iter().map(|r| (r.start, Asked::default())).collect();
-        loop {
-            let after = |pc: u32| firsts.get(&pc).copied().unwrap_or(Asked::ALL);
-            let new = group.iter().map(|r| (r.start, r.asked(&after).1)).collect();
-            if new == firsts {
-                break;
-            }
-            firsts = new;
-        }
-        let after = |pc: u32| firsts.get(&pc).copied().unwrap_or(Asked::ALL);
-        all.extend(group.into_iter().filter_map(|r| {
-            let asked = r.asked(&after).0;
-            program(&micro, r, &asked, calls).ok()
-        }));
+        all.extend(group(&micro, &used, starts, calls));
     }
     all
 }
@@ -1885,6 +1889,34 @@ pub fn translate(logic: &[u8], ee: &Ee) -> Result<(Vec<u8>, Vec<u8>)> {
         all.extend(p.of.iter().flat_map(|(a, w)| [*a, *w as u32, (*w >> 32) as u32]));
     }
     Ok((module.write(), all.iter().flat_map(|v| v.to_le_bytes()).collect()))
+}
+
+/// The module with these programs translated, each from its first instruction and after each end, and the list of them:
+/// each with its place in the table, its start, and what it was made of.
+#[cfg(fuzzing)]
+pub fn vector(logic: &[u8], programs: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<Vec<u32>>)> {
+    let mut module = Module::read(logic)?;
+    let calls = Calls {
+        micro: module.export("fast_micro")?,
+        kick: module.export("fast_kick")?,
+        control: module.export("fast_control")?,
+        set_control: module.export("fast_set_control")?,
+    };
+    let mut lists = vec![];
+    for p in programs {
+        let mut micro = p.clone();
+        micro.resize(0x4000, 0);
+        let count = p.len() / 8;
+        let used: Vec<bool> = (0..0x800).map(|k| k < count).collect();
+        let ends = (0..count).filter(|k| micro[k * 8 + 7] >> 6 & 1 == 1).map(|k| k as u32 + 2);
+        let mut list = vec![];
+        for p in group(&micro, &used, [0].into_iter().chain(ends).collect(), calls) {
+            list.extend([module.add(&p.code), p.start, p.of.len() as u32]);
+            list.extend(p.of.iter().flat_map(|(a, w)| [*a, *w as u32, (*w >> 32) as u32]));
+        }
+        lists.push(list);
+    }
+    Ok((module.write(), lists))
 }
 
 /// A module's sections, to which functions of one type are added.

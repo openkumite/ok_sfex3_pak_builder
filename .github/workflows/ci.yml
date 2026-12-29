@@ -21,3 +21,32 @@ jobs:
     uses: openkumite/ok_pak_common/.github/workflows/builder.yml@7747d7af9f5cb9200c37a43ec67f898bf9368ff3
     permissions:
       contents: write
+
+  # any files, transfers, drawing lists and vector programs, for a minute each: see fuzz/run.sh
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1, i686-unknown-linux-gnu
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            fuzz
+            fuzz/vector
+      - name: A compiler for 32 bits
+        run: sudo apt-get update && sudo apt-get install -y g++-multilib
+      - name: Format and clippy
+        run: |
+          for d in fuzz fuzz/vector; do
+            cargo fmt --manifest-path $d/Cargo.toml --all --check
+            RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --manifest-path $d/Cargo.toml --workspace -- -D warnings
+          done
+      - run: sh fuzz/run.sh 60
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz
+          path: fuzz/artifacts

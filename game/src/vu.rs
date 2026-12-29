@@ -493,7 +493,8 @@ pub(crate) fn block(micro: &[u8], first: u32, pipe: &Pipe, noted: bool) -> Resul
                     // (only what goes to the upper half's own register, or a turn of two)
                     lower_first = false;
                     steps.push(step(K::Move, OLD, da, 0));
-                    if l.s == da {
+                    // (the same number may be a whole number's, too)
+                    if l.s == da && reads(l, da) {
                         l.s = OLD;
                     }
                     if l.t == da && matches!(l.k, K::Div | K::Sqrt | K::Rsqrt) {
@@ -664,6 +665,15 @@ fn status(mac: u32) -> u32 {
     u32::from(mac & 15 != 0) | u32::from(mac & 0xf0 != 0) << 1 | u32::from(mac & 0xf000 != 0) << 3
 }
 
+/// Whether both halves of an instruction are known ones.
+#[cfg(fuzzing)]
+pub fn good(low: u32, up: u32) -> bool {
+    upper(up).is_ok() && (up >> 31 == 1 || lower(low, 0).is_ok())
+}
+
+/// How many blocks a program may run through. (Fuzzing makes many that never end.)
+const LONGEST: u32 = if cfg!(fuzzing) { 1000 } else { 1_000_000 };
+
 impl Vu {
     /// With as much memory for data as for its program.
     pub fn new(size: usize) -> Self {
@@ -762,8 +772,12 @@ impl Vu {
     fn get(&self, n: u8) -> F4 {
         self.vf[usize::from(n & 63)]
     }
+    /// (register 0 always holds the same)
     #[inline(always)]
     fn put(&mut self, n: u8, m: u8, v: F4) {
+        if n == 0 {
+            return;
+        }
         let to = &mut self.vf[usize::from(n & 63)];
         *to = if m == 15 { v } else { v.over(*to, m) };
     }
@@ -953,9 +967,7 @@ impl Vu {
                 self.stuck[k] = self.sticky;
             }
         }
-        if o.d != 0 {
-            self.put(o.d, o.m, v);
-        }
+        self.put(o.d, o.m, v);
     }
 
     /// An instruction of the main processor: its results are there at once.
@@ -1040,7 +1052,7 @@ impl Vu {
             Ok(code.blocks.len() - 1)
         };
         let mut n = find(code, &self.micro, at, &Pipe::default())?;
-        for _ in 0..1_000_000 {
+        for _ in 0..LONGEST {
             let b = code.blocks.get(n).context("no such block")?;
             for s in &b.steps {
                 self.step(s);
@@ -1080,11 +1092,14 @@ impl Vu {
     pub fn kick(&mut self, at: u32) {
         let size = self.size;
         let mut at = (at as usize * 16) & (size - 1);
-        for _ in 0..size / 16 {
+        // (no list is longer than the memory: a bad one ends there)
+        let mut left = size;
+        while left > 0 {
             let mut tag = [0; 8];
             tag.copy_from_slice(&self.mem[at..at + 8]);
             let tag = u64::from_le_bytes(tag);
-            let len = 16 + crate::gif::length(tag);
+            let len = (16 + crate::gif::length(tag)).min(left);
+            left -= len;
             if at + len <= size {
                 self.kicks.extend_from_slice(&self.mem[at..at + len]);
             } else {
@@ -1098,5 +1113,35 @@ impl Vu {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs one instruction (the lower half first), an end, and the pair after it.
+    fn ran(low: u32, up: u32) -> Vu {
+        let mut vu = Vu::new(0x4000);
+        for (to, w) in
+            vu.micro.as_chunks_mut::<4>().0.iter_mut().zip([low, up, 0x8000_033c, 0x4000_02ff, 0x8000_033c, 0x2ff])
+        {
+            *to = w.to_le_bytes();
+        }
+        vu.mem[..64].fill(1);
+        vu.start(0).unwrap();
+        vu
+    }
+
+    #[test]
+    fn register_0_stays_as_it_is() {
+        // LQ vf0, 0(vi0)
+        assert_eq!(ran(0x01e0_0000, 0x2ff).vf[0].bits(), [0, 0, 0, 1_f32.to_bits()]);
+    }
+
+    #[test]
+    fn whole_numbers_are_not_taken_for_vectors_of_the_same_number() {
+        // ADD vf5, vf5, vf0 and LQ vf5, 0(vi5): the upper half's result counts
+        assert_eq!(ran(0x01e5_2800, 0x01e0_2968).vf[5].bits(), [0, 0, 0, 1_f32.to_bits()]);
     }
 }

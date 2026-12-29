@@ -160,7 +160,7 @@ impl Card {
     }
     fn read(&mut self, ee: &mut Ee, fd: usize, to: u32, len: usize) -> i32 {
         let Some((file, at)) = self.at(fd) else { return NONE };
-        let data = &file[*at..(*at + len).min(file.len())];
+        let data = &file[*at..at.saturating_add(len).min(file.len())];
         ee.write(to, data);
         *at += data.len();
         data.len() as i32

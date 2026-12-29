@@ -73,6 +73,23 @@ interpreter (pictures, sound and the whole memory are the same, byte for byte), 
 in Original Mode and in Arena Mode's tag, dramatic, team and four-player battles, a trial, and saving and loading. Not
 played through yet: Original Mode to its endings, and all of Character Edit Mode.
 
+## Fuzzing
+
+`sh fuzz/run.sh [SECONDS] [TARGET...]` gives everything that reads outside data any bytes, and fails if something panics
+or two ways that must agree do not. CI runs each target for a minute.
+
+| Target | What it tries |
+| --- | --- |
+| `card` | A saved memory card, then any calls of the card library |
+| `picture` | Drawing lists and textures; skipping what is there already must change nothing |
+| `program` | The program file |
+| `sound` | Sound commands, banks and music |
+| `transfer` | Transfers to the vector unit, whole and in two parts |
+| `vector` | Vector programs, translated and interpreted: both must leave the same behind |
+
+They are built for 32 bits, as the pak is, which needs `g++-multilib` and
+`rustup target add i686-unknown-linux-gnu wasm32-wasip1` on Linux.
+
 ## Development
 
 - `src/` implements the shared `PakBuilder`, CLI and installable module. The files of the disc are read by
