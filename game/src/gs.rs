@@ -77,6 +77,46 @@ impl Order {
     }
 }
 
+/// How a format's pages lie: where each point is, a page's width and height as powers of two, its points.
+struct Layout<'a>(&'a [u16], u32, u32, usize);
+impl Order {
+    fn layout(&self, format: u8) -> Layout<'_> {
+        match format {
+            C16 => Layout(&self.h16, 6, 6, 4096),
+            C16S => Layout(&self.h16s, 6, 6, 4096),
+            Z16 => Layout(&self.z16, 6, 6, 4096),
+            Z16S => Layout(&self.z16s, 6, 6, 4096),
+            T8 => Layout(&self.b8, 7, 6, 8192),
+            T4 => Layout(&self.n4, 7, 7, 16384),
+            Z32 | Z24 => Layout(&self.z32, 6, 5, 2048),
+            _ => Layout(&self.w32, 6, 5, 2048),
+        }
+    }
+}
+impl Layout<'_> {
+    /// The addresses of points next to each other in a row, in units of their own size.
+    #[inline(always)]
+    fn places(&self, (base, width): (u32, u32), (x, y): (u32, u32), count: u32, mut f: impl FnMut(usize)) {
+        let Self(table, w, h, per) = *self;
+        // (a page's width counts in units of 64 points)
+        let across = if w == 7 { width.div_ceil(2).max(1) } else { width.max(1) };
+        let row = &table[((y & ((1 << h) - 1)) << w) as usize..][..1 << w];
+        let (mut x, end) = (x, x + count);
+        while x < end {
+            // (columns go on at 0 after 2047)
+            let page = (y >> h) * across + ((x & 2047) >> w);
+            // the base counts in blocks of 256 bytes
+            let start = base as usize * (per / 32) + page as usize * per;
+            let from = x & ((1 << w) - 1);
+            let n = ((1 << w) - from).min(end - x);
+            for place in &row[from as usize..][..n as usize] {
+                f((start + usize::from(*place)) & (WORDS / 2048 * per - 1));
+            }
+            x += n;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Vertex {
     pub x: i32,
@@ -160,6 +200,9 @@ pub struct Gs {
     held: HashMap<u64, (u64, u64)>,
     /// The parts of pictures that were sent, by where they went: what they held and the memory's age after that.
     sent: HashMap<[u64; 4], (u64, usize, u64)>,
+    /// Every point for itself, to compare with.
+    #[cfg(fuzzing)]
+    plain: bool,
     /// Shapes and new textures: how much was drawn.
     pub drawn: [u64; 2],
     /// How the next shapes are drawn, until a register changes.
@@ -220,6 +263,8 @@ impl Gs {
             cache: HashMap::new(),
             held: HashMap::new(),
             sent: HashMap::new(),
+            #[cfg(fuzzing)]
+            plain: false,
             drawn: [0; 2],
             look: None,
             picture: Picture::default(),
@@ -232,9 +277,10 @@ impl Gs {
     pub fn same(&self, other: &Self) -> bool {
         self.vram == other.vram && self.clut == other.clut
     }
-    /// Without what it remembers only to save time: the memory and the registers stay.
+    /// Without what it does only to save time: the memory and the registers stay.
     #[cfg(fuzzing)]
     pub fn forget(&mut self) {
+        self.plain = true;
         self.sent.clear();
         self.held.clear();
         self.cache.clear();
@@ -381,23 +427,9 @@ impl Gs {
 
     /// The address of a point, in units of its own size.
     fn at(&self, base: u32, width: u32, format: u8, x: u32, y: u32) -> usize {
-        let o = &self.order;
-        let (table, w, h, per) = match format {
-            C16 => (&o.h16, 6, 6, 4096),
-            C16S => (&o.h16s, 6, 6, 4096),
-            Z16 => (&o.z16, 6, 6, 4096),
-            Z16S => (&o.z16s, 6, 6, 4096),
-            T8 => (&o.b8, 7, 6, 8192),
-            T4 => (&o.n4, 7, 7, 16384),
-            Z32 | Z24 => (&o.z32, 6, 5, 2048),
-            _ => (&o.w32, 6, 5, 2048),
-        };
-        // (a page's width counts in units of 64 points)
-        let across = if w == 7 { width.div_ceil(2).max(1) } else { width.max(1) };
-        let page = (y >> h) * across + (x >> w);
-        let place = usize::from(table[(((y & ((1 << h) - 1)) << w) + (x & ((1 << w) - 1))) as usize]);
-        // the base counts in blocks of 256 bytes
-        (base as usize * (per / 32) + page as usize * per + place) & (WORDS / 2048 * per - 1)
+        let mut at = 0;
+        self.order.layout(format).places((base, width), (x, y), 1, |k| at = k);
+        at
     }
     /// Base in blocks, width in 64 points.
     pub fn read(&self, base: u32, width: u32, format: u8, x: u32, y: u32) -> u32 {
@@ -500,6 +532,55 @@ impl Gs {
             joined = [std::mem::take(&mut self.moving.rest), data.to_vec()].concat();
             &joined[..]
         };
+        #[cfg(fuzzing)]
+        let whole = !self.plain;
+        #[cfg(not(fuzzing))]
+        let whole = true;
+        if whole && self.moving.x < w && matches!(format, C32 | C16 | C16S | T8 | T4) {
+            let layout = self.order.layout(format);
+            let (vram, mut left, mut k) = (&mut self.vram, data.len() * 8 / bits, 0);
+            while left > 0 && y < h {
+                let n = (w - x).min(left.try_into().unwrap_or(u32::MAX));
+                let (to, from) = ((base, width), ((dx + x) & 2047, (dy + y) & 2047));
+                match format {
+                    C32 => {
+                        let mut row = data[k * 4..].as_chunks::<4>().0.iter();
+                        layout.places(to, from, n, |at| {
+                            vram[at & (WORDS - 1)] = row.next().map_or(0, |b| u32::from_le_bytes(*b));
+                        });
+                    }
+                    T8 => {
+                        let mut row = data[k..].iter();
+                        layout.places(to, from, n, |at| {
+                            let (word, by) = (&mut vram[(at / 4) & (WORDS - 1)], at % 4 * 8);
+                            *word = *word & !(0xff << by) | row.next().map_or(0, |b| u32::from(*b)) << by;
+                        });
+                    }
+                    T4 => {
+                        let mut k = k;
+                        layout.places(to, from, n, |at| {
+                            let (word, by) = (&mut vram[(at / 8) & (WORDS - 1)], at % 8 * 4);
+                            *word = *word & !(15 << by) | (u32::from(data[k / 2]) >> (k % 2 * 4) & 15) << by;
+                            k += 1;
+                        });
+                    }
+                    _ => {
+                        let mut row = data[k * 2..].as_chunks::<2>().0.iter();
+                        layout.places(to, from, n, |at| {
+                            let (word, by) = (&mut vram[(at / 2) & (WORDS - 1)], at % 2 * 16);
+                            let v = row.next().map_or(0, |b| u32::from(u16::from_le_bytes(*b)));
+                            *word = *word & !(0xffff << by) | v << by;
+                        });
+                    }
+                }
+                (left, k, x) = (left - n as usize, k + n as usize, x + n);
+                if x == w {
+                    (x, y) = (0, y + 1);
+                }
+            }
+            (self.moving.x, self.moving.y) = (x, y);
+            return self.came(place, held, data_len, (first, count), h);
+        }
         let mut put = |gs: &mut Self, v: u32| {
             if y < h {
                 gs.write(base, width, format, (dx + x) & 2047, (dy + y) & 2047, v);
@@ -524,7 +605,11 @@ impl Gs {
             }),
         }
         (self.moving.x, self.moving.y) = (x, y);
-        if y >= h {
+        self.came(place, held, data_len, (first, count), h);
+    }
+    /// A part of a picture is in the memory.
+    fn came(&mut self, place: [u64; 4], held: Option<u64>, len: usize, (first, count): (usize, usize), h: u32) {
+        if self.moving.y >= h {
             self.moving.on = false;
         }
         self.touch(first, count);
@@ -532,7 +617,7 @@ impl Gs {
             if self.sent.len() >= 4096 {
                 self.sent.clear();
             }
-            self.sent.insert(place, (held, data_len, self.age));
+            self.sent.insert(place, (held, len, self.age));
         }
     }
 
@@ -620,10 +705,33 @@ impl Gs {
             _ => expand(v, self.texa),
         };
         let mut rgba = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let v = self.read(base, width, format, x, y);
-                rgba.push(if paletted { color(self.clut[(start + v as usize) & 511], kind) } else { color(v, format) });
+        #[cfg(fuzzing)]
+        let whole = !self.plain;
+        #[cfg(not(fuzzing))]
+        let whole = true;
+        if whole && matches!(format, T8 | T4) {
+            let colors: Vec<u32> = (0..256).map(|v| color(self.clut[(start + v) & 511], kind)).collect();
+            let layout = self.order.layout(format);
+            let vram = &self.vram;
+            for y in 0..h {
+                if format == T8 {
+                    layout.places((base, width), (0, y), w, |at| {
+                        rgba.push(colors[(vram[(at / 4) & (WORDS - 1)] >> (at % 4 * 8) & 0xff) as usize]);
+                    });
+                } else {
+                    layout.places((base, width), (0, y), w, |at| {
+                        rgba.push(colors[(vram[(at / 8) & (WORDS - 1)] >> (at % 8 * 4) & 15) as usize]);
+                    });
+                }
+            }
+        } else {
+            for y in 0..h {
+                for x in 0..w {
+                    let v = self.read(base, width, format, x, y);
+                    let c =
+                        if paletted { color(self.clut[(start + v as usize) & 511], kind) } else { color(v, format) };
+                    rgba.push(c);
+                }
             }
         }
         let texture = Rc::new(Texture { size: [w as usize, h as usize], rgba, made: Default::default() });
