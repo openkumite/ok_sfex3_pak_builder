@@ -19,6 +19,15 @@ const MEM: u32 = 1;
 const SCRATCH: u32 = 2;
 const VU: u32 = 3;
 const PART: u32 = 4;
+/// These only build what is drawn: skin, body parts, the stage's parts, shadows. A beat that nobody will see goes
+/// without them, and the game goes on just the same: its memory stays alike but for the lists that they build.
+const ONLY_SEEN: [&str; 5] = [
+    "createSkinning__FP4_PLWP6_PLMDL",
+    "plTrans__FP4_PLWP4_PPW",
+    "drawExPrts__FP4_PLWP4_PPW",
+    "JStgTrans__FP5STG_Wi",
+    "kage_trans_parts__FP4_PLWP4_PPWUsP6_PLMDL",
+];
 /// Larger functions take the engine too long.
 const LARGEST: usize = 5000;
 
@@ -1516,6 +1525,16 @@ fn write_function(
     let mut parts = Parts::open(&mut body, list.len() as u32);
     for (n, first) in list.iter().enumerate() {
         parts.start(&mut body, n as u32);
+        if n == 0 && ONLY_SEEN.iter().any(|name| ee.names.get(*name) == Some(&from)) {
+            // back at once
+            let b = &mut body;
+            w!(b; local_get(EE), i32_load(arg(offset_of!(Ee, dark))));
+            b.begin(BlockType::Empty);
+            b.word(31);
+            w!(b; i32_const(1), i32_or);
+            b.leave();
+            b.end();
+        }
         let mut done = 0;
         let mut k = *first;
         loop {
@@ -1655,7 +1674,9 @@ struct Runs {
 }
 fn runs(micro: &[u8], used: &[bool], start: u32) -> Result<Runs> {
     let words: Vec<u64> = micro.as_chunks().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
-    let noted = words.iter().any(|w| w >> 63 == 0 && (0x14..=0x1b).contains(&((*w as u32) >> 25)));
+    // (the main processor may ask for the first unit's flags)
+    let noted =
+        micro.len() < 0x4000 || words.iter().any(|w| w >> 63 == 0 && (0x14..=0x1b).contains(&((*w as u32) >> 25)));
     // every run of steps, by where it starts and what is on its way then
     let mut keys = vec![(start, Pipe::default())];
     let mut known_at = HashMap::from([(keys[0].clone(), 0)]);
@@ -1789,8 +1810,8 @@ fn program(micro: &[u8], runs: Runs, asked: &[Asked], calls: Calls) -> Result<Pr
     Ok(Program { start, of, code: b.finish() })
 }
 
-/// The programs that are in the memory together. `starts`: where one may start.
-fn group(micro: &[u8], used: &[bool], mut starts: Vec<u32>, calls: Calls) -> Vec<Program> {
+/// The programs that are in the memory together. `starts`: where one may start. `all`: any flags may be asked for later.
+fn group(micro: &[u8], used: &[bool], mut starts: Vec<u32>, calls: Calls, all: bool) -> Vec<Program> {
     starts.sort_unstable();
     starts.dedup();
     starts.retain(|pc| used.get(*pc as usize) == Some(&true));
@@ -1799,14 +1820,14 @@ fn group(micro: &[u8], used: &[bool], mut starts: Vec<u32>, calls: Calls) -> Vec
     // one may ask for the flags of the one before it
     let mut firsts: HashMap<u32, Asked> = group.iter().map(|r| (r.start, Asked::default())).collect();
     loop {
-        let after = |pc: u32| firsts.get(&pc).copied().unwrap_or(Asked::ALL);
+        let after = |pc: u32| if all { Asked::ALL } else { firsts.get(&pc).copied().unwrap_or(Asked::ALL) };
         let new = group.iter().map(|r| (r.start, r.asked(&after).1)).collect();
         if new == firsts {
             break;
         }
         firsts = new;
     }
-    let after = |pc: u32| firsts.get(&pc).copied().unwrap_or(Asked::ALL);
+    let after = |pc: u32| if all { Asked::ALL } else { firsts.get(&pc).copied().unwrap_or(Asked::ALL) };
     group
         .into_iter()
         .filter_map(|r| {
@@ -1816,25 +1837,31 @@ fn group(micro: &[u8], used: &[bool], mut starts: Vec<u32>, calls: Calls) -> Vec
         .collect()
 }
 
-/// The drawing programs in the program's data: each is a list of transfers to the second vector unit.
-fn programs(ee: &Ee, calls: Calls) -> Vec<Program> {
+/// The vector units' programs in the program's data: each is a list of transfers. Which unit one is for is not to be
+/// seen there, so each is made for both. `first`: for the first one, whose memories are smaller, and whose flags the
+/// main processor may read.
+fn programs(ee: &Ee, calls: Calls, first: bool) -> Vec<Program> {
     let mut all = vec![];
     let mut names: Vec<(&String, u32)> =
         ee.names.iter().filter(|n| n.0.starts_with("MPG_")).map(|(n, a)| (n, *a)).collect();
     names.sort_by_key(|n| (n.1, n.0.clone()));
+    let size: usize = if first { 0x1000 } else { 0x4000 };
     for (_, from) in names.iter().filter(|n| !n.0.to_lowercase().ends_with("end")) {
-        let Some((_, end)) = names.iter().find(|n| n.1 > *from && n.0.to_lowercase().ends_with("end")) else {
+        // (some have no end of their own)
+        let Some((_, end)) = names.iter().find(|n| n.1 > *from) else {
             continue;
         };
-        let (mut micro, mut used) = (vec![0; 0x4000], vec![false; 0x800]);
+        let (mut micro, mut used) = (vec![0; size], vec![false; size / 8]);
         let mut starts = vec![];
         let mut at = *from;
         while at < *end {
             let code = ee.u32(at);
             at += 4;
             if code >> 24 & 0x7f == 0x4a {
-                let (to, count) =
-                    (code as usize & 0x7ff, if code >> 16 & 255 == 0 { 256 } else { code as usize >> 16 & 255 });
+                let (to, count) = (
+                    code as usize & (size / 8 - 1),
+                    if code >> 16 & 255 == 0 { 256 } else { code as usize >> 16 & 255 },
+                );
                 let Some(used) = used.get_mut(to..to + count) else { continue };
                 used.fill(true);
                 micro[to * 8..][..count * 8].copy_from_slice(ee.bytes(at, count * 8));
@@ -1845,7 +1872,7 @@ fn programs(ee: &Ee, calls: Calls) -> Vec<Program> {
                 at += count as u32 * 8;
             }
         }
-        all.extend(group(&micro, &used, starts, calls));
+        all.extend(group(&micro, &used, starts, calls, first));
     }
     all
 }
@@ -1882,19 +1909,21 @@ pub fn translate(logic: &[u8], ee: &Ee) -> Result<(Vec<u8>, Vec<u8>)> {
     }
     let mut all = vec![count];
     all.append(&mut list);
-    let programs = programs(ee, calls);
-    all.push(programs.len() as u32);
-    for p in programs {
-        all.extend([module.add(&p.code), p.start, p.of.len() as u32]);
-        all.extend(p.of.iter().flat_map(|(a, w)| [*a, *w as u32, (*w >> 32) as u32]));
+    for first in [true, false] {
+        let programs = programs(ee, calls, first);
+        all.push(programs.len() as u32);
+        for p in programs {
+            all.extend([module.add(&p.code), p.start, p.of.len() as u32]);
+            all.extend(p.of.iter().flat_map(|(a, w)| [*a, *w as u32, (*w >> 32) as u32]));
+        }
     }
     Ok((module.write(), all.iter().flat_map(|v| v.to_le_bytes()).collect()))
 }
 
 /// The module with these programs translated, each from its first instruction and after each end, and the list of them:
-/// each with its place in the table, its start, and what it was made of.
+/// each with its place in the table, its start, and what it was made of. `first`: for the first unit.
 #[cfg(fuzzing)]
-pub fn vector(logic: &[u8], programs: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<Vec<u32>>)> {
+pub fn vector(logic: &[u8], programs: &[Vec<u8>], first: bool) -> Result<(Vec<u8>, Vec<Vec<u32>>)> {
     let mut module = Module::read(logic)?;
     let calls = Calls {
         micro: module.export("fast_micro")?,
@@ -1905,12 +1934,12 @@ pub fn vector(logic: &[u8], programs: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<Vec<u3
     let mut lists = vec![];
     for p in programs {
         let mut micro = p.clone();
-        micro.resize(0x4000, 0);
+        micro.resize(if first { 0x1000 } else { 0x4000 }, 0);
         let count = p.len() / 8;
-        let used: Vec<bool> = (0..0x800).map(|k| k < count).collect();
+        let used: Vec<bool> = (0..micro.len() / 8).map(|k| k < count).collect();
         let ends = (0..count).filter(|k| micro[k * 8 + 7] >> 6 & 1 == 1).map(|k| k as u32 + 2);
         let mut list = vec![];
-        for p in group(&micro, &used, [0].into_iter().chain(ends).collect(), calls) {
+        for p in group(&micro, &used, [0].into_iter().chain(ends).collect(), calls, first) {
             list.extend([module.add(&p.code), p.start, p.of.len() as u32]);
             list.extend(p.of.iter().flat_map(|(a, w)| [*a, *w as u32, (*w >> 32) as u32]));
         }

@@ -36,6 +36,8 @@ These are the original's default buttons. **Option Mode → Game Option → Key 
 | Start | Pause; back in menus | Enter | Start |
 | Select | Training and trials: positions as at the start | | L1 + L2 |
 
+- On the touch pad R1 and R2 are in the corners on the right.
+- On a pad that never sends Cross, because its player gave that button something else to do, Circle confirms as well.
 - Esc is the console's reset button. On the title and before it, Esc leaves the game.
 - In the modes for two players at this computer, they share the keyboard: P1 uses WASD with F, G, V, B and P2 uses the
   arrows with semicolon, quote, period, slash.
@@ -56,6 +58,9 @@ These are the original's default buttons. **Option Mode → Game Option → Key 
   functions are replaced at their addresses; everything else is the disc's code.
 - `gs.rs`, `gif.rs` and `vif.rs` take the program's drawing lists, and `picture.rs` collects their triangles for the
   engine, which draws them at the window's full resolution.
+- What is sent to be drawn waits until a picture is asked for. A device that is too slow for 60 pictures a second shows
+  fewer, at the game's full speed if it can: steps that nobody will see are not drawn, and the first ones of a longer
+  row do not even build their figures and stage.
 - `spu.rs` plays the voices and the music the program's sound driver asks for.
 - `card.rs` is the memory card, `engine.rs` the side to OpenKumite.
 
@@ -81,10 +86,10 @@ or two ways that must agree do not. CI runs each target for a minute.
 | Target | What it tries |
 | --- | --- |
 | `card` | A saved memory card, then any calls of the card library |
-| `picture` | Drawing lists and textures; skipping what is there already must change nothing |
+| `picture` | Drawing lists and textures; the shortcuts for what is there already, or not looked at, must change nothing |
 | `program` | The program file |
 | `sound` | Sound commands, banks and music |
-| `transfer` | Transfers to the vector unit, whole and in two parts |
+| `transfer` | Transfers to the vector unit, whole, in two parts, and reduced for a step that nobody sees |
 | `vector` | Vector programs, translated and interpreted: both must leave the same behind |
 
 They are built for 32 bits, as the pak is, which needs `g++-multilib` and

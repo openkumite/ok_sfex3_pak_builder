@@ -1,12 +1,12 @@
 //! The engine's side: shows the pictures, plays the sound, and gives the program the players' pads and a memory card.
 use crate::{
     card::Card,
-    console::{Console, Disc},
+    console::{Console, Disc, SEEN},
     picture::Picture,
 };
 use anyhow::{Context, Result, ensure};
 use kumite_sdk::{
-    self as sdk, Game, Input, Key, button,
+    self as sdk, Game, Input, Key, TouchButton, TouchPlace, button,
     console::{ConsolePass, GsDraw},
 };
 
@@ -47,6 +47,25 @@ fn buttons(p: u16) -> u16 {
     let held = all.into_iter().filter(|(b, _)| p & b != 0).fold(0, |all, (_, b)| all | b);
     // Select: the engine's pad has none, and the game uses neither L1 nor L2
     if held & 5 == 5 { held & !5 | 0x100 } else { held }
+}
+
+/// Outside of fights Circle confirms, too, on a pad that never had a Cross: its player gave that something else to do.
+fn confirming(p: u16, crossed: &mut bool) -> u16 {
+    *crossed |= p & 0x40 != 0;
+    if p & 0x20 != 0 && !*crossed { p | 0x40 } else { p }
+}
+
+/// The on-screen pad has the heavy punch and kick as well.
+fn touch_buttons() -> Vec<TouchButton> {
+    [(TouchPlace::TopRight, "R1", PadButton::R1), (TouchPlace::BottomRight, "R2", PadButton::R2)]
+        .map(|(place, label, b)| TouchButton { place, label: label.into(), buttons: 1 << b as u16 })
+        .into()
+}
+/// Those of the pad's buttons that are named here, by their place in `TouchButton::buttons`.
+#[derive(Clone, Copy)]
+enum PadButton {
+    R1 = 5,
+    R2 = 7,
 }
 
 /// Where the program keeps what it is doing.
@@ -95,8 +114,13 @@ struct Fighter {
     shown: Option<Picture>,
     /// Pads 3 and 4 are there from their first press on.
     joined: [bool; 2],
+    /// Which pads had a Cross.
+    crossed: [bool; 4],
     shakes: [[u8; 2]; 4],
     shared: bool,
+    /// Beats since the last picture, and how many there were before each of the last ones.
+    beats: usize,
+    before: [usize; 4],
     /// Beats left of the press that pauses a fight nobody looks at.
     pause: u8,
 }
@@ -104,6 +128,7 @@ impl Fighter {
     fn open() -> Result<Self> {
         // the program mixes the music and the effects itself
         sdk::levels(1., 1., false, (1., 0));
+        sdk::touch_pad(touch_buttons());
         let (program, list) = (read("disc/SLUS_201.30")?, read("translated.bin")?);
         let console = Self::console(&program, &list, sdk::saved(CARD).map_or_else(Card::default, |c| Card::load(&c)))?;
         Ok(Self {
@@ -114,8 +139,11 @@ impl Fighter {
             stream: sdk::stream(&[]),
             shown: None,
             joined: [false; 2],
+            crossed: [false; 4],
             shakes: [[0; 2]; 4],
             shared: false,
+            beats: 0,
+            before: [0; 4],
             pause: 0,
         })
     }
@@ -139,6 +167,11 @@ impl Fighter {
             self.pause = 4;
         }
         let mut pads = input.pads.map(buttons);
+        if !State(&self.console).fights() {
+            for (pad, crossed) in pads.iter_mut().zip(&mut self.crossed) {
+                *pad = confirming(*pad, crossed);
+            }
+        }
         if self.pause > 0 {
             self.pause -= 1;
             pads[0] |= 0x800;
@@ -146,8 +179,11 @@ impl Fighter {
         for (joined, pad) in self.joined.iter_mut().zip(&pads[2..]) {
             *joined |= *pad != 0;
         }
+        // an engine that is behind runs as many beats before each picture: all but the last ones stay unseen
+        self.beats += 1;
+        let dark = self.before.iter().all(|n| self.beats + SEEN <= *n);
         let there = [true, true, self.joined[0], self.joined[1]];
-        self.console.beat(std::array::from_fn(|p| there[p].then_some(pads[p])))?;
+        self.console.beat(std::array::from_fn(|p| there[p].then_some(pads[p])), dark)?;
 
         let mut sound = vec![[0.; 2]; self.stream.wanted.min(9600) as usize];
         self.console.sound(self.stream.rate.max(1), &mut sound);
@@ -173,7 +209,9 @@ impl Fighter {
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
         let resized = self.pass.size().map(|v| v as f32) != size;
         self.pass.resize(size[0] as u32, size[1] as u32);
-        let new = self.console.machine.gs.whole.take();
+        self.before.rotate_left(1);
+        self.before[3] = std::mem::take(&mut self.beats);
+        let new = self.console.picture()?;
         if new.is_none() && !resized {
             return Ok(());
         }
@@ -254,6 +292,14 @@ mod tests {
         let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1);
         assert!(near(cut([0., 0., 1., 1.], part, [2560., 1600.]), [213.33, 0., 2346.67, 1600.]));
         assert!(near(cut([0.5, 0.25, 2., 0.75], part, [2560., 1600.]), [1280., 400., 2346.67, 1200.]));
+    }
+
+    #[test]
+    fn circle_confirms_until_there_is_a_cross() {
+        let mut crossed = false;
+        let mut press = |p| confirming(p, &mut crossed);
+        assert_eq!((press(0x20), press(0x1000), press(0x20)), (0x60, 0x1000, 0x60));
+        assert_eq!((press(0x40), press(0x20)), (0x40, 0x20));
     }
 
     #[test]

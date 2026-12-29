@@ -17,6 +17,10 @@ pub struct Vif {
     tops: u32,
     second: bool,
     itops: u32,
+    /// The programs do not run: nobody sees what they draw.
+    pub idle: bool,
+    /// Stops where a picture is whole; the rest waits.
+    pub until: bool,
     /// How many programs ran.
     pub runs: u64,
 }
@@ -36,6 +40,8 @@ impl Default for Vif {
             tops: 0,
             second: false,
             itops: 0,
+            idle: false,
+            until: false,
             runs: 0,
         }
     }
@@ -55,21 +61,13 @@ impl Vif {
         while let Some(code) = all.get(at) {
             let code = u32::from_le_bytes(*code);
             let (imm, num, cmd) = (code & 0xffff, code >> 16 & 0xff, code >> 24 & 0x7f);
+            // (nearly half of the commands do nothing)
+            if cmd == 0 {
+                at += 1;
+                continue;
+            }
             let count = if num == 0 { 256 } else { num };
-            let need = match cmd {
-                0x20 => 1,
-                0x30 | 0x31 => 4,
-                0x4a => count * 2,
-                0x50 | 0x51 => (if imm == 0 { 0x1_0000 } else { imm }) * 4,
-                0x60.. => {
-                    let bits = (32 >> (cmd & 3)) * ((cmd >> 2 & 3) + 1);
-                    let bits = if cmd & 15 == 15 { 16 } else { bits };
-                    let [cl, wl] = self.cycle;
-                    let loads = if wl <= cl || wl == 0 { count } else { cl * (count / wl) + (count % wl).min(cl) };
-                    (loads * bits).div_ceil(32)
-                }
-                _ => 0,
-            } as usize;
+            let need = need(self.cycle, code);
             let Some(body) = all.get(at + 1..at + 1 + need) else {
                 self.waiting = all.get(at..).unwrap_or_default().to_vec();
                 break;
@@ -83,7 +81,7 @@ impl Vif {
                 4 => self.itops = imm & 0x3ff,
                 5 => self.mode = imm & 3,
                 // nothing to wait for: everything is done at once
-                0 | 6 | 7 | 0x10 | 0x11 | 0x13 => {}
+                6 | 7 | 0x10 | 0x11 | 0x13 => {}
                 0x20 => self.mask = word(0),
                 0x30 => self.row = std::array::from_fn(word),
                 0x31 => self.col = std::array::from_fn(word),
@@ -93,6 +91,9 @@ impl Vif {
                     self.second = !self.second;
                     self.tops = if self.second { self.base + self.offset } else { self.base };
                     self.runs += 1;
+                    if self.idle {
+                        continue;
+                    }
                     if cmd == 0x17 {
                         vu.go_on()?
                     } else {
@@ -102,6 +103,10 @@ impl Vif {
                         gif.feed(gs, &vu.kicks);
                     }
                     vu.kicks.clear();
+                    if self.until && gs.as_ref().is_some_and(|g| g.1.whole.is_some()) {
+                        self.waiting = all.get(at..).unwrap_or_default().to_vec();
+                        break;
+                    }
                 }
                 0x4a => {
                     let from = imm as usize * 8;
@@ -117,8 +122,13 @@ impl Vif {
                 0x50 | 0x51 => {
                     if let Some((gif, gs)) = &mut gs {
                         gif.feed(gs, body.as_flattened());
+                        if self.until && gs.whole.is_some() {
+                            self.waiting = all.get(at..).unwrap_or_default().to_vec();
+                            break;
+                        }
                     }
                 }
+                0x60.. if self.idle && passing(code, self.mode) => {}
                 0x60.. => self.unpack(vu, cmd, imm, count, body),
                 _ => bail!("unknown vector transfer {code:08x}"),
             }
@@ -154,6 +164,27 @@ impl Vif {
         {
             to.copy_from_slice(body);
             return true;
+        }
+        // (most by far: rows without a gap, and nothing of what was there stays)
+        let end = at + count as usize * 16;
+        if cl == wl
+            && mix.old == 0
+            && let Some(to) = vu.mem[..vu.size].get_mut(at..end)
+        {
+            let to = to.as_chunks_mut().0;
+            match cmd & 15 {
+                8 => {
+                    fill(to, body, &mix, |b: &[u8; 12]| {
+                        [low(b), u32::from_le_bytes([b[8], b[9], b[10], b[11]]).into()]
+                    });
+                    return true;
+                }
+                4 => {
+                    fill(to, body, &mix, |b: &[u8; 8]| [low(b); 2]);
+                    return true;
+                }
+                _ => {}
+            }
         }
         let place = |k: u32| ((first + k / wl * cl + k % wl) as usize * 16) & (vu.size - 1);
         let to = &mut vu.mem[..];
@@ -251,6 +282,128 @@ impl Vif {
     }
 }
 
+/// Adds what is mostly short: for that, asking the engine to copy takes longer than the copying.
+#[inline]
+pub fn pieces(to: &mut Vec<u8>, from: &[u8]) {
+    if from.len() > 512 {
+        to.extend_from_slice(from);
+        return;
+    }
+    let (all, rest) = from.as_chunks::<16>();
+    all.iter().for_each(|b| to.extend_from_slice(b));
+    let (all, rest) = rest.as_chunks::<4>();
+    all.iter().for_each(|b| to.extend_from_slice(b));
+    rest.iter().for_each(|b| to.push(*b));
+}
+
+/// How many words follow a command.
+#[inline(always)]
+fn need([cl, wl]: [u32; 2], code: u32) -> usize {
+    let (imm, num, cmd) = (code & 0xffff, code >> 16 & 0xff, code >> 24 & 0x7f);
+    let count = if num == 0 { 256 } else { num };
+    let words = match cmd {
+        0x20 => 1,
+        0x30 | 0x31 => 4,
+        0x4a => count * 2,
+        0x50 | 0x51 => (if imm == 0 { 0x1_0000 } else { imm }) * 4,
+        0x60.. => {
+            let bits = (32 >> (cmd & 3)) * ((cmd >> 2 & 3) + 1);
+            let bits = if cmd & 15 == 15 { 16 } else { bits };
+            let loads = if wl <= cl || wl == 0 { count } else { cl * (count / wl) + (count % wl).min(cl) };
+            (loads * bits).div_ceil(32)
+        }
+        _ => 0,
+    };
+    words as usize
+}
+/// Whether only the next program reads what this command brings: the half of the memory that it is given is filled
+/// anew for each. Without a program it is for none.
+fn passing(code: u32, mode: u32) -> bool {
+    code >> 24 & 0x7f >= 0x60 && code >> 15 & 1 == 1 && mode != 2
+}
+
+/// Takes out of transfers what an idle [`Vif`] would only step over.
+#[derive(Clone)]
+pub struct Sieve {
+    cycle: [u32; 2],
+    mode: u32,
+    /// Words of the last command that are still to come, and what to do with them.
+    owed: usize,
+    with: With,
+    /// A mask that no command has asked for yet.
+    mask: Option<[u8; 4]>,
+    /// What stays of this transfer.
+    left: Vec<u8>,
+    /// This transfer began with a command.
+    alone: bool,
+}
+#[derive(Clone, Copy)]
+enum With {
+    Drop,
+    Keep,
+    Mask,
+}
+impl Default for Sieve {
+    fn default() -> Self {
+        let Vif { cycle, mode, .. } = Vif::default();
+        Self { cycle, mode, owed: 0, with: With::Drop, mask: None, left: vec![], alone: true }
+    }
+}
+impl Sieve {
+    /// The next part of a transfer.
+    pub fn part(&mut self, data: &[u8]) {
+        let mut all = data.as_chunks::<4>().0;
+        loop {
+            if self.owed > 0 {
+                let (now, rest) = all.split_at(self.owed.min(all.len()));
+                match self.with {
+                    With::Drop => {}
+                    With::Keep => pieces(&mut self.left, now.as_flattened()),
+                    With::Mask => self.mask = now.first().copied().or(self.mask),
+                }
+                all = rest;
+                self.owed -= now.len();
+            }
+            let Some((code, rest)) = all.split_first() else { return };
+            all = rest;
+            let (code, bytes) = (u32::from_le_bytes(*code), code);
+            let cmd = code >> 24 & 0x7f;
+            // (more than half of the commands do nothing, or set a mask for the next one)
+            if cmd == 0 {
+                continue;
+            }
+            self.owed = need(self.cycle, code);
+            self.with = match cmd {
+                0x20 => With::Mask,
+                _ if passing(code, self.mode) => With::Drop,
+                _ => {
+                    match cmd {
+                        1 => self.cycle = [code & 0xff, code >> 8 & 0xff],
+                        5 => self.mode = code & 3,
+                        0x60.. => self.set_mask(),
+                        _ => {}
+                    }
+                    self.left.extend_from_slice(bytes);
+                    With::Keep
+                }
+            };
+        }
+    }
+    fn set_mask(&mut self) {
+        if let Some(mask) = self.mask.take() {
+            self.left.extend_from_slice(&0x2000_0000_u32.to_le_bytes());
+            self.left.extend_from_slice(&mask);
+        }
+    }
+    /// The transfer is whole. What is left of it, unless a command goes on from the last one or in the next one.
+    pub fn end(&mut self) -> Option<Vec<u8>> {
+        self.set_mask();
+        let left = std::mem::take(&mut self.left);
+        let alone = std::mem::replace(&mut self.alone, self.owed == 0);
+        (alone && self.alone).then_some(left)
+    }
+}
+
 /// Which parts of a row are new, which stay, and what the others are.
 struct Mix {
     new: u128,
@@ -258,6 +411,23 @@ struct Mix {
     fixed: u128,
 }
 
+/// The first eight bytes as a number.
+fn low(b: &[u8]) -> u64 {
+    b.first_chunk().map_or(0, |b| u64::from_le_bytes(*b))
+}
+/// Rows that follow each other.
+#[inline(always)]
+fn fill<const N: usize>(to: &mut [[u8; 16]], body: &[u8], mix: &Mix, row: impl Fn(&[u8; N]) -> [u64; 2]) {
+    // (in halves: whole ones become multiplications)
+    let halves = |v: u128| [v as u64, (v >> 64) as u64];
+    let (new, fixed) = (halves(mix.new), halves(mix.fixed));
+    for (to, b) in to.iter_mut().zip(body.as_chunks().0) {
+        let [a, b] = row(b);
+        let (l, h) = to.split_at_mut(8);
+        l.copy_from_slice(&(a & new[0] | fixed[0]).to_le_bytes());
+        h.copy_from_slice(&(b & new[1] | fixed[1]).to_le_bytes());
+    }
+}
 fn rows<const N: usize>(
     mem: &mut [u8],
     count: u32,

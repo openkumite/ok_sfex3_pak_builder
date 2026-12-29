@@ -78,13 +78,20 @@ fn blend(alpha: u64) -> (GsBlend, Option<u8>, bool) {
     (form, fix, false)
 }
 
+/// Which part of the memory shapes are drawn into, and whether they are part of the picture.
+fn target(gs: &Gs) -> (u32, bool) {
+    let x = gs.context((gs.mode() >> 9 & 1) as usize);
+    let never = x.test & 0xf == 1 || x.test >> 16 & 7 == 1;
+    ((x.frame & 0x1ff) as u32, matches!((x.frame >> 24 & 0x3f) as u8, C32 | C24) && !never)
+}
+
 impl Look {
     fn new(gs: &mut Gs) -> Self {
         let mode = gs.mode();
         let c = (mode >> 9 & 1) as usize;
         let x = gs.context(c);
         let part = |v: u64, at: u32, bits: u32| v >> at & ((1 << bits) - 1);
-        let (page, format) = (part(x.frame, 0, 9) as u32, part(x.frame, 24, 6) as u8);
+        let ((page, drawn), format) = (target(gs), part(x.frame, 24, 6) as u8);
         let test = x.test;
         // (the alpha test: never, always, less, less or equal, equal, greater or equal, greater, not equal)
         let reference = part(test, 4, 8) as u8;
@@ -95,7 +102,6 @@ impl Look {
             7 if reference == 0 => Some(0),
             _ => None,
         };
-        let never = test & 0xf == 1 || test >> 16 & 7 == 1;
         let tested = test >> 16 & 1 == 1;
         let (blend, fix, dims) = if mode >> 6 & 1 == 1 { blend(x.alpha) } else { (GsBlend::Opaque, None, false) };
         let texture = (mode >> 4 & 1 == 1 && matches!(format, C32 | C24)).then(|| gs.texture(c));
@@ -115,7 +121,7 @@ impl Look {
         }
         .bytes();
         let size = texture.as_ref().map_or([1; 2], |t| t.size);
-        let draw = (matches!(format, C32 | C24) && !never).then(|| Draw {
+        let draw = drawn.then(|| Draw {
             draw: GsDraw {
                 first: 0,
                 count: 0,
@@ -182,17 +188,23 @@ pub struct Corner {
 }
 
 impl Gs {
-    fn look(&mut self) -> Rc<Look> {
-        if let Some(l) = &self.look {
-            return l.clone();
-        }
-        let l = Rc::new(Look::new(self));
-        self.look = Some(l.clone());
-        l
-    }
     /// A shape of one corner, two (`sprite`: a rectangle, else a line) or three.
     pub fn shape(&mut self, need: usize, sprite: bool) {
-        let look = self.look();
+        if self.blind {
+            let (page, drawn) = target(self);
+            if !drawn || self.picture.page.is_some_and(|p| p != page) {
+                self.finish();
+            }
+            if drawn {
+                self.picture.page = Some(page);
+            }
+            return;
+        }
+        let look = self.look.take().unwrap_or_else(|| Rc::new(Look::new(self)));
+        self.shape_as(&look, need, sprite);
+        self.look = Some(look);
+    }
+    fn shape_as(&mut self, look: &Look, need: usize, sprite: bool) {
         let Some(draw) = &look.draw else {
             // the finished picture is copied on its way to the screen
             self.finish();
@@ -202,9 +214,6 @@ impl Gs {
             self.finish();
         }
         self.picture.page = Some(look.page);
-        if self.blind {
-            return;
-        }
         let corners = [self.queue[0].at, self.queue[1].at, self.queue[2].at];
         let last = corners[need - 1].color;
         let to = &mut self.picture;
@@ -269,8 +278,9 @@ impl Gs {
         }
         let count = to.indices.len() as u32 - first;
         self.drawn[0] += 1;
+        let goes_on = std::mem::replace(&mut self.goes_on, true);
         match to.draws.last_mut() {
-            Some(d) if d.same(draw) => d.draw.count += count,
+            Some(d) if goes_on || d.same(draw) => d.draw.count += count,
             _ => to.draws.push(Draw { draw: GsDraw { first, count, ..draw.draw }, ..draw.clone() }),
         }
     }
@@ -279,6 +289,7 @@ impl Gs {
         if self.picture.page.is_none() {
             return;
         }
+        self.goes_on = false;
         let mut old = std::mem::take(&mut self.picture);
         if old.draws.iter().any(|d| d.dims) {
             let first = |d: &Draw| Draw {
