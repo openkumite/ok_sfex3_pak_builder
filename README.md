@@ -47,6 +47,34 @@ These are the original's default buttons. **Option Mode → Game Option → Key 
 - There is a memory card in slot 1, which stays with the pak's saves in OpenKumite. As on the console, save in
   **Option Mode → Memory Card**, or turn Auto Save on there.
 
+## Four players: 2 vs 2 and free for all
+
+Both are under **Arena Mode → Multi Play Mode**. Computer opponents take the places without a player.
+
+- **2 vs 2:** choose **Dramatic Battle**, then for example `1P·2P vs 3P·4P`.
+- **Free for All** is not in the original. It uses the same line-ups, but everybody fights everybody. Each fighter turns
+  to the nearest opponent, the last one standing wins alone, and when the time is up the one with the most life wins.
+
+## Network play
+
+**Network Mode**, the last row of the game's first menu, connects two to four computers. All of them run the same
+console together, so every mode of the game works in a room: player 1 is the one who opened it.
+
+1. Somebody runs a [matchbox](https://github.com/johanhelsing/matchbox) room server which all computers can reach, for
+   example `matchbox_server 0.0.0.0:3536` in a home network.
+2. The host chooses **Open a new room**, the number of players and the server's address, then **Open**, and tells the
+   others the room code.
+3. The others choose **Join a room**, enter the same code and server, then **Join**.
+
+Up and Down change a digit, Left and Right go to the next one. With a keyboard, a server's name can be typed as well.
+Cross confirms, Triangle goes back.
+
+- Everybody needs a pak of the same disc and the same version of this builder.
+- All play with the host's memory card (with an empty one if it is too full to send), so its unlocked fighters are there
+  for everyone. Nothing is saved to anybody's card in a room.
+- Select or Esc, pressed twice, leaves the room.
+- If one computer is slow, all wait for it.
+
 ## How it works
 
 `game/` holds a small console of its own, in Rust compiled to WebAssembly:
@@ -63,6 +91,7 @@ These are the original's default buttons. **Option Mode → Game Option → Key 
   row do not even build their figures and stage.
 - `spu.rs` plays the voices and the music the program's sound driver asks for.
 - `card.rs` is the memory card, `engine.rs` the side to OpenKumite.
+- `royal.rs` adds the free for all and the row of the network to the program, `network.rs` is the way into a room.
 
 A pak's logic belongs to its disc, so OpenKumite makes the pak again from the disc for each new version of the builder.
 
@@ -85,7 +114,7 @@ or two ways that must agree do not. CI runs each target for a minute.
 
 | Target | What it tries |
 | --- | --- |
-| `card` | A saved memory card, then any calls of the card library |
+| `card` | A saved memory card, a room's setup, then any calls of the card library |
 | `picture` | Drawing lists and textures; the shortcuts for what is there already, or not looked at, must change nothing |
 | `program` | The program file |
 | `sound` | Sound commands, banks and music |

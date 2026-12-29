@@ -5,11 +5,12 @@ use crate::{
     gif::Gif,
     gs::Gs,
     picture::Picture,
+    royal::{Royal, STOPS},
     spu::Spu,
     vif::{Sieve, Vif, pieces},
     vu::{Fast, Vu},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::VecDeque;
 
 /// The console's buttons, as the pad sends them.
@@ -208,6 +209,7 @@ pub struct Machine {
     /// How strongly the pads shake: the light and the heavy motor.
     pub shakes: [[u8; 2]; 4],
     pub spu: Spu,
+    pub royal: Royal,
     pub card: Card,
     heap: [u32; 2],
     pub log: bool,
@@ -386,6 +388,9 @@ impl Host for Machine {
     fn call(&mut self, ee: &mut Ee, hook: u32) -> Result<Then> {
         if hook == u32::MAX {
             return self.system(ee);
+        }
+        if let Some((.., at)) = (hook as usize).checked_sub(HOOKS.len() + 1).and_then(|k| STOPS.get(k)) {
+            return self.royal.stop(ee, *at);
         }
         let (name, hook) = HOOKS.get(hook as usize).unwrap_or(&("", Hook::WaitSwap));
         match hook {
@@ -616,6 +621,10 @@ pub fn load(program: &[u8]) -> Result<Ee> {
     // where the program waits for the next picture
     let swap = HOOKS.len() as u32;
     hooks.push((named("dblb_Swap__Fv")? + 0x20, swap));
+    for ((at, there, _), k) in STOPS.iter().zip(swap + 1..) {
+        ensure!(ee.u32(*at) == *there, "the program has other code at {at:x}");
+        hooks.push((*at, k));
+    }
     for (at, k) in hooks {
         ee.hook(at, k)?;
     }
@@ -653,6 +662,7 @@ impl Console {
                 pads: [None; 4],
                 shakes: [[0; 2]; 4],
                 spu: Spu::default(),
+                royal: Royal::default(),
                 card: Card::default(),
                 heap: [0; 2],
                 log: false,

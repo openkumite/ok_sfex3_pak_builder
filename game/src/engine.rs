@@ -2,7 +2,8 @@
 use crate::{
     card::Card,
     console::{Console, Disc, SEEN},
-    picture::Picture,
+    network::{Line, Network, News, Phase, START},
+    picture::{LETTER, Letters, Picture},
 };
 use anyhow::{Context, Result, ensure};
 use kumite_sdk::{
@@ -72,6 +73,12 @@ enum PadButton {
 mod state {
     pub const MODE: u32 = 0xe5_9300;
     pub const PAUSED: u32 = 0x4e_5381;
+    /// The first menu is open.
+    pub const MENU: u32 = 0x30_8607;
+    pub const FIGHTERS: u32 = 0xc1_9e90;
+    pub const FIGHTER: u32 = 0x35b0;
+    /// Of the chances.
+    pub const SEEDS: u32 = 0x4e_5428;
 }
 #[derive(Clone, Copy)]
 struct State<'a>(&'a Console);
@@ -86,17 +93,32 @@ impl State<'_> {
     fn fights(self) -> bool {
         self.plays() && self.at(2) == 5 && self.0.ee.u8(state::PAUSED) == 0
     }
+    fn menu(self) -> bool {
+        self.plays() || self.0.ee.u8(state::MENU) != 0
+    }
+    /// What all computers of a room must have alike.
+    fn hash(self) -> u32 {
+        let ee = &self.0.ee;
+        let parts = (0..4).map(|n| state::FIGHTERS + n * state::FIGHTER);
+        let parts = parts.flat_map(|at| [(at, 0x60), (at + 0x3570, 0x20)]);
+        let all = parts.chain([(state::MODE, 0x1c0), (state::SEEDS, 8)]);
+        let mix = |h: u32, word: &[u8]| {
+            (h ^ word.iter().fold(0, |w, b| w << 8 | u32::from(*b))).wrapping_mul(16_777_619).rotate_left(5)
+        };
+        all.fold(0, |h, (at, len)| ee.bytes(at, len).chunks(4).fold(h, mix))
+    }
     /// Player 2 is someone at this computer.
     fn two(self) -> bool {
         let chosen =
             self.plays() && [self.at(2), self.at(3)] != [0, 1] && self.at(0x188) & 0x80 != 0 && self.at(0x198) == 1;
-        // tag, dramatic, team battle and the modes for up to four; then the row of the menu
+        // tag, dramatic, team battle and the modes for up to four, free for all among them; then the row of the menu
         chosen
             && match (self.at(0x199), self.at(0x19a)) {
                 (0, row) => row != 1,
                 (1, row) => row == 2,
                 (2, row) => row == 0,
-                (_, dramatic) => dramatic == 0 || self.at(0x19b) != 0,
+                // ("1P COM x 2 vs COM" and "1P COM vs COM x 2" are for one)
+                (_, dramatic) => dramatic == 0 || ![0, 6].contains(&self.at(0x19b)),
             }
     }
 }
@@ -123,6 +145,14 @@ struct Fighter {
     before: [usize; 4],
     /// Beats left of the press that pauses a fight nobody looks at.
     pause: u8,
+    network: Network,
+    letters: Option<Letters>,
+    /// What was written over the last picture.
+    lines: Vec<Line>,
+    /// Buttons still held from the network's page.
+    quiet: u16,
+    /// Beats of a new console on its way to the first menu.
+    starting: Option<u32>,
 }
 impl Fighter {
     fn open() -> Result<Self> {
@@ -130,7 +160,7 @@ impl Fighter {
         sdk::levels(1., 1., false, (1., 0));
         sdk::touch_pad(touch_buttons());
         let (program, list) = (read("disc/SLUS_201.30")?, read("translated.bin")?);
-        let console = Self::console(&program, &list, sdk::saved(CARD).map_or_else(Card::default, |c| Card::load(&c)))?;
+        let console = Self::console(&program, &list, Self::own_card())?;
         Ok(Self {
             program,
             list,
@@ -145,6 +175,11 @@ impl Fighter {
             beats: 0,
             before: [0; 4],
             pause: 0,
+            network: Network::default(),
+            letters: None,
+            lines: vec![],
+            quiet: 0,
+            starting: None,
         })
     }
     fn console(program: &[u8], list: &[u8], card: Card) -> Result<Console> {
@@ -153,8 +188,41 @@ impl Fighter {
         c.machine.card = card;
         Ok(c)
     }
+    fn own_card() -> Card {
+        sdk::saved(CARD).map_or_else(Card::default, |c| Card::load(&c))
+    }
+    /// A new console, which goes to the first menu by itself.
+    fn restart(&mut self, card: Card) -> Result<()> {
+        self.console = Self::console(&self.program, &self.list, card)?;
+        self.starting = Some(0);
+        self.pause = 0;
+        Ok(())
+    }
+    /// Unseen beats with START pressed again and again, the same ones on every computer. Whether it is there.
+    fn start(&mut self, mut beats: u32) -> Result<bool> {
+        for _ in 0..8 {
+            if State(&self.console).menu() || beats > 3000 {
+                self.starting = None;
+                return Ok(true);
+            }
+            let press = if beats % 24 < 4 { START } else { 0 };
+            self.console.beat([Some(press), Some(0), None, None], true)?;
+            beats += 1;
+        }
+        self.starting = Some(beats);
+        Ok(false)
+    }
     fn tick(&mut self, input: &Input) -> Result<()> {
-        if input.keys.iter().any(|(_, k)| *k == Key::Back) {
+        if let Some(beats) = self.starting
+            && !self.start(beats)?
+        {
+            return Ok(());
+        }
+        if self.network.phase == Phase::Playing {
+            return self.together(input);
+        }
+        let paged = self.network.phase != Phase::Closed;
+        if !paged && input.keys.iter().any(|(_, k)| *k == Key::Back) {
             if !State(&self.console).plays() {
                 sdk::exit("");
                 return Ok(());
@@ -172,37 +240,87 @@ impl Fighter {
                 *pad = confirming(*pad, crossed);
             }
         }
+        if paged {
+            // the menu behind the page stays as it is
+            let all = pads.iter().fold(0, |all, p| all | p);
+            let card = &self.console.machine.card;
+            if let News::Begin(card) = self.network.tick(input, all, || Card::load(&card.save())) {
+                self.restart(card)?;
+                self.share(false);
+                return Ok(());
+            }
+            (pads, self.quiet) = ([0; 4], all);
+        } else {
+            // what closed the page is no press for the menu
+            self.quiet &= pads.iter().fold(0, |all, p| all | p);
+            pads = pads.map(|p| p & !self.quiet);
+        }
         if self.pause > 0 {
             self.pause -= 1;
-            pads[0] |= 0x800;
+            pads[0] |= START;
         }
         for (joined, pad) in self.joined.iter_mut().zip(&pads[2..]) {
             *joined |= *pad != 0;
         }
+        let there = [true, true, self.joined[0], self.joined[1]];
+        self.beat(std::array::from_fn(|p| there[p].then_some(pads[p])))?;
+
+        let machine = &mut self.console.machine;
+        if std::mem::take(&mut machine.royal.network) {
+            self.network.open("");
+        }
+        if std::mem::take(&mut machine.card.changed) {
+            ensure!(sdk::save(CARD, &machine.card.save()), "cannot keep the memory card");
+        }
+        self.share(State(&self.console).two());
+        Ok(())
+    }
+    /// A tick in a room: a beat as soon as everybody's pads are there.
+    fn together(&mut self, input: &Input) -> Result<()> {
+        let mut pad = input.pads.iter().fold(0, |all, p| all | buttons(*p));
+        if !State(&self.console).fights() {
+            pad = confirming(pad, &mut self.crossed[0]);
+        }
+        match self.network.advance(input, pad, State(&self.console).hash()) {
+            Ok(Some(pads)) => {
+                self.beat(pads)?;
+                // nobody's own card is written to, and there is no room within a room
+                self.console.machine.card.changed = false;
+                self.console.machine.royal.network = false;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(_) => self.restart(Self::own_card()),
+        }
+    }
+    fn share(&mut self, two: bool) {
+        if two != self.shared {
+            self.shared = two;
+            sdk::share_keyboard(two);
+        }
+    }
+    /// A sixtieth of a second of the console, with its sound.
+    fn beat(&mut self, pads: [Option<u16>; 4]) -> Result<()> {
         // an engine that is behind runs as many beats before each picture: all but the last ones stay unseen
         self.beats += 1;
         let dark = self.before.iter().all(|n| self.beats + SEEN <= *n);
-        let there = [true, true, self.joined[0], self.joined[1]];
-        self.console.beat(std::array::from_fn(|p| there[p].then_some(pads[p])), dark)?;
+        self.console.beat(pads, dark)?;
 
         let mut sound = vec![[0.; 2]; self.stream.wanted.min(9600) as usize];
         self.console.sound(self.stream.rate.max(1), &mut sound);
         self.stream = sdk::stream(sound.as_flattened());
 
-        let machine = &mut self.console.machine;
-        for (player, (now, was)) in (0..).zip(machine.shakes.iter().zip(&mut self.shakes)) {
+        // in a room only one of them is here
+        let own = (self.network.phase == Phase::Playing).then_some(self.network.seat);
+        let machine = &self.console.machine;
+        for (player, (now, was)) in machine.shakes.iter().zip(&mut self.shakes).enumerate() {
             if now != was {
                 *was = *now;
-                sdk::rumble(player, f32::from(now[1]) / 255., f32::from(now[0].min(1)));
+                if own.is_none_or(|own| own == player) {
+                    let player = if own.is_some() { 0 } else { player as u8 };
+                    sdk::rumble(player, f32::from(now[1]) / 255., f32::from(now[0].min(1)));
+                }
             }
-        }
-        if std::mem::take(&mut machine.card.changed) {
-            ensure!(sdk::save(CARD, &machine.card.save()), "cannot keep the memory card");
-        }
-        let two = State(&self.console).two();
-        if two != self.shared {
-            self.shared = two;
-            sdk::share_keyboard(two);
         }
         Ok(())
     }
@@ -212,10 +330,21 @@ impl Fighter {
         self.before.rotate_left(1);
         self.before[3] = std::mem::take(&mut self.beats);
         let new = self.console.picture()?;
-        if new.is_none() && !resized {
+        let lines = self.network.lines();
+        if new.is_none() && !resized && lines == self.lines {
             return Ok(());
         }
-        let Some(picture) = new.or_else(|| self.shown.take()) else { return Ok(()) };
+        let Some(plain) = new.or_else(|| self.shown.take()) else { return Ok(()) };
+        if self.letters.is_none() && State(&self.console).menu() {
+            self.letters = Letters::of(&plain);
+        }
+        let paged = self.letters.as_ref().filter(|_| !lines.is_empty()).map(|letters| {
+            let mut picture = plain.clone();
+            page(&mut picture, letters, &lines, self.network.phase);
+            picture
+        });
+        let picture = paged.as_ref().unwrap_or(&plain);
+        self.lines = lines;
         // 4:3 in the middle
         let part = [(size[1] * 4. / 3. / size[0]).min(1.), (size[0] * 0.75 / size[1]).min(1.)];
         let mut vertices = picture.vertices.clone();
@@ -241,8 +370,37 @@ impl Fighter {
         });
         let draws = draws.collect::<Result<_>>()?;
         ensure!(self.pass.frame_gs(&vertices, &picture.indices, draws, [0.; 3]), TOO_OLD);
-        self.shown = Some(picture);
+        // (its textures are those of the plain one)
+        self.shown = Some(plain);
         Ok(())
+    }
+}
+
+/// The network's page, in the look of the program's own menus.
+fn page(picture: &mut Picture, letters: &Letters, lines: &[Line], phase: Phase) {
+    const CHOSEN: [u8; 4] = [150, 76, 28, 128];
+    let width = |text: &str| text.chars().count() as f32 * LETTER;
+    if phase == Phase::Playing {
+        for l in lines {
+            let w = width(&l.left);
+            picture.stone(letters, [304. - w / 2., 316., w + 32., 36.]);
+            picture.write(letters, [320. - w / 2., 324.], &l.left, [128; 4], None);
+        }
+        return;
+    }
+    let [left, top, wide, high] = [60., 56., 520., 72. + lines.len() as f32 * 30.];
+    picture.stone(letters, [left, top, wide, high]);
+    let title = "Network mode";
+    picture.write(letters, [320. - width(title) / 2., top + 16.], title, [128; 4], None);
+    for (k, l) in lines.iter().enumerate() {
+        let y = top + 56. + k as f32 * 30.;
+        let color = if l.chosen { CHOSEN } else { [128; 4] };
+        // (the end of a long address is what one is typing)
+        let most = 21;
+        let cut = l.right.chars().count().saturating_sub(most);
+        let right: String = l.right.chars().skip(cut).collect();
+        picture.write(letters, [left + 24., y], &l.left, color, None);
+        picture.write(letters, [left + wide - 24. - width(&right), y], &right, color, l.digit);
     }
 }
 

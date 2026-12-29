@@ -9,7 +9,9 @@ pub mod fast;
 mod four;
 pub mod gif;
 pub mod gs;
+pub mod network;
 pub mod picture;
+pub mod royal;
 pub mod spu;
 #[cfg(feature = "translate")]
 pub mod translate;
