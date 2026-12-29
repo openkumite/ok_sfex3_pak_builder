@@ -209,7 +209,7 @@ pub struct Machine {
     /// How strongly the pads shake: the light and the heavy motor.
     pub shakes: [[u8; 2]; 4],
     pub spu: Spu,
-    royal: Royal,
+    pub royal: Royal,
     pub card: Card,
     heap: [u32; 2],
     pub log: bool,

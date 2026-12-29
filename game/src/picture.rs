@@ -31,13 +31,89 @@ impl Draw {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Picture {
     pub vertices: Vec<GsVertex>,
     pub indices: Vec<u32>,
     pub draws: Vec<Draw>,
     /// Which part of the memory it would be drawn into.
     pub page: Option<u32>,
+}
+
+/// The program's own lettering and the stone behind its menus.
+#[derive(Clone)]
+pub struct Letters {
+    font: Rc<Texture>,
+    stone: Rc<Texture>,
+}
+impl Letters {
+    /// From a picture of a menu.
+    pub fn of(picture: &Picture) -> Option<Self> {
+        let of = |size| picture.draws.iter().filter_map(|d| d.texture.as_ref()).find(|t| t.size == size).cloned();
+        Some(Self { font: of([256, 64])?, stone: of([128, 128])? })
+    }
+}
+/// How wide a character is, in points of a screen of 640 x 448.
+pub const LETTER: f32 = 15.;
+
+impl Picture {
+    /// A rectangle of a texture, or a plain one, over the picture: where on a screen of 640 x 448, and which part.
+    fn put(&mut self, texture: Option<&Rc<Texture>>, [x, y, w, h]: [f32; 4], from: [f32; 4], color: [u8; 4]) {
+        let draw = Draw {
+            draw: GsDraw {
+                first: self.indices.len() as u32,
+                count: 0,
+                texture: None,
+                clamp: [false; 2],
+                nearest: false,
+                blend: GsBlend::Over,
+                fix: None,
+                once: false,
+                depth: GsDepth::Always,
+                depth_write: false,
+                scissor: None,
+            },
+            texture: texture.cloned(),
+            scissor: None,
+            dims: false,
+        };
+        if !self.draws.last().is_some_and(|d| d.same(&draw)) {
+            self.draws.push(draw);
+        }
+        let size = texture.map_or([1.; 2], |t| t.size.map(|v| v as f32));
+        let look = GsLook { texture: texture.map(|_| 0), texture_alpha: true, above: None }.bytes();
+        let first = self.vertices.len() as u32;
+        for (a, b) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
+            let pos = [(x + a * w) / 320. - 1., 1. - (y + b * h) / 224., 1., 1.];
+            let uv = [(from[0] + a * from[2]) / size[0], (from[1] + b * from[3]) / size[1]];
+            self.vertices.push(GsVertex { pos, uv, color, fog: [0; 4], look });
+        }
+        self.indices.extend([0, 1, 2, 2, 1, 3].map(|k| first + k));
+        if let Some(d) = self.draws.last_mut() {
+            d.draw.count += 6;
+        }
+    }
+    /// The stone of the menus with its light edge.
+    pub fn stone(&mut self, letters: &Letters, [x, y, w, h]: [f32; 4]) {
+        self.put(Some(&letters.stone), [x, y, w, h], [0., 0., w / 2., h / 2.], [128; 4]);
+        for (edge, light) in
+            [([x, y, w, 2.], 150), ([x, y, 2., h], 150), ([x, y + h - 2., w, 2.], 60), ([x + w - 2., y, 2., h], 60)]
+        {
+            self.put(None, edge, [0.; 4], [light, light, light, 128]);
+        }
+    }
+    /// The lettering has no small letters. `marked`: one of the characters, in another color.
+    pub fn write(&mut self, letters: &Letters, [x, y]: [f32; 2], text: &str, color: [u8; 4], marked: Option<usize>) {
+        for (k, c) in text.chars().enumerate() {
+            let c = c.to_ascii_uppercase();
+            let n = if (' '..='Z').contains(&c) || c == '_' { c as usize - 32 } else { '?' as usize - 32 };
+            let from = [(n % 16 * 16) as f32, (n / 16 * 16) as f32, 16., 16.];
+            let color = if marked == Some(k) { [128, 128, 128, 128] } else { color };
+            if n > 0 {
+                self.put(Some(&letters.font), [x + k as f32 * LETTER, y, 20., 20.], from, color);
+            }
+        }
+    }
 }
 
 /// Everything the registers say of how to draw, taken apart once.

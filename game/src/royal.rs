@@ -1,4 +1,6 @@
-//! A free for all, which the program has nearly whole: with a flag of its own each fighter is of another team, strikes
+//! What the program's menus have besides its own: a free for all and, in the first one, the way to [`crate::network`].
+//!
+//! The free for all, which the program has nearly whole: with a flag of its own each fighter is of another team, strikes
 //! all the others and turns to the nearest. What no menu of its leads to is added here: its row, that it ends with the
 //! last one standing, and that this one has the winner's scene. Two sides of two remain below, as in a dramatic battle.
 use crate::ee::{Ee, Then};
@@ -21,8 +23,13 @@ pub enum At {
     Target,
     Fallen,
     View,
+    LastRow,
+    RowChosen,
+    MainSheet,
+    MoreBelow,
+    MainLabel,
 }
-pub const STOPS: [(u32, u32, At); 14] = [
+pub const STOPS: [(u32, u32, At); 19] = [
     // setMultiModeSelect, moveMultiModeSelect, dispMultiModeSelect, sel_trans_moji0, dispBattleModeSelect
     (0x26_5bbc, 0xa083_0001, At::MenuRows),
     (0x26_5d08, 0xa271_019e, At::MenuChosen),
@@ -41,6 +48,12 @@ pub const STOPS: [(u32, u32, At); 14] = [
     (0x22_f6f0, 0x9242_357b, At::Target),
     (0x22_03e8, 0x5065_001f, At::Fallen),
     (0x13_e8f4, 0xaf82_0594, At::View),
+    // the first menu: demo_move twice, set8a_move
+    (0x11_f568, 0x2c42_0004, At::LastRow),
+    (0x11_f4d8, 0x8c85_0184, At::RowChosen),
+    (0x28_9614, 0x3c0c_0038, At::MainSheet),
+    (0x28_96e4, 0x1051_0013, At::MoreBelow),
+    (0x28_977c, 0x02e0_302d, At::MainLabel),
 ];
 
 const GAME: u32 = 0xe5_9300;
@@ -58,10 +71,17 @@ const LIFE: u32 = 0x357d;
 const OUT: u8 = 0xff;
 
 /// The label: 192 x 32 places in the colours of the sheet that has the others.
-const LABEL: &[u8; 192 * 32] = include_bytes!("../assets/free_for_all.bin");
+/// (drawn with the free font Nimbus Roman; the numbers are places in the palette of the disc's sheet)
+const LABEL: &[u8; 192 * 32] = include_bytes!("../assets/free_for_all.label");
 
 /// Where the program reads the label's place on its sheet from: the system's part of the memory, which nobody uses here.
 const PLACE: u32 = 0xf_ff00;
+
+/// The first menu's sixth row, for its own sheet, of 256 x 256.
+const NETWORK: &[u8; 256 * 32] = include_bytes!("../assets/network_mode.label");
+const NETWORK_PLACE: u32 = PLACE + 16;
+const NETWORK_ROW: u32 = 5;
+const MENU_ROW: u32 = 0x30_8605;
 
 /// What the winner's scene changed: the side, and where its winner was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +95,8 @@ pub struct Royal {
     changed: Option<Changed>,
     /// Whom each has turned to.
     target: [Option<u32>; 4],
+    /// The first menu's last row was chosen.
+    pub network: bool,
 }
 
 fn low(ee: &Ee, n: usize) -> u32 {
@@ -134,17 +156,33 @@ impl Royal {
             At::Sheet => {
                 ee.r[18] = ee.r[4];
                 let sheets = ee.names.get("select_tex_ptr").copied().context("no select_tex_ptr")?;
-                let list = ee.u32(ee.u32(sheets + 0x10) + 4);
-                let sheet = ee.u32(list) & 0x1ff_ffff;
-                let row = |y: u32| sheet + 0x20 + (96 + y) * 512 + 192;
-                // (only where nothing is)
-                if (0..32).all(|y| ee.bytes(row(y), 192).iter().all(|p| *p == 0)) {
-                    for (k, v) in (0..).zip([192, 96, 192, 32]) {
-                        ee.set_u32(PLACE + k * 4, v);
-                    }
-                    for (y, line) in (0..).zip(LABEL.chunks(192)) {
-                        ee.write(row(y), line);
-                    }
+                put(ee, sheets + 0x10, 512, [192, 96, 192, 32], LABEL, PLACE);
+            }
+            At::MainSheet => {
+                set(ee, 12, 0x38_0000);
+                let sheets = ee.names.get("op_demo_tex_ptr").copied().context("no op_demo_tex_ptr")?;
+                put(ee, sheets + 0xd0, 256, [0, 224, 256, 32], NETWORK, NETWORK_PLACE);
+            }
+            At::LastRow => {
+                let more = low(ee, 2) < NETWORK_ROW;
+                set(ee, 2, more.into());
+            }
+            At::RowChosen => {
+                set(ee, 5, ee.u32(low(ee, 4) + 0x184));
+                if u32::from(ee.u8(MENU_ROW)) == NETWORK_ROW {
+                    self.network = true;
+                    // the menu stays as it is
+                    return Ok(Then::Go(ee.pc + 0xb4));
+                }
+            }
+            At::MoreBelow => {
+                ee.r[5] = ee.r[16];
+                return Ok(Then::Go(if low(ee, 2) == 3 { ee.pc + 0x50 } else { next + 4 }));
+            }
+            At::MainLabel => {
+                ee.r[6] = ee.r[23];
+                if low(ee, 17) == NETWORK_ROW {
+                    set(ee, 16, NETWORK_PLACE);
                 }
             }
             At::LineUps => {
@@ -271,6 +309,21 @@ impl Royal {
         if ee.u8(side + COUNT) == 1 && plays(ee) {
             swap(ee, side + MEMBERS, side + MEMBERS + at * 4);
             ee.set_u8(side + COUNT, count);
+        }
+    }
+}
+/// A label goes on a sheet of others, where nothing is, and what says where to its place in the memory.
+fn put(ee: &mut Ee, sheet: u32, wide: u32, at: [u32; 4], label: &[u8], place: u32) {
+    let list = ee.u32(ee.u32(sheet) + 4);
+    let points = (ee.u32(list) & 0x1ff_ffff) + 0x20;
+    let [x, y, w, h] = at;
+    let row = |k: u32| points + (y + k) * wide + x;
+    for (k, v) in (0..).zip(at) {
+        ee.set_u32(place + k * 4, v);
+    }
+    if (0..h).all(|k| ee.bytes(row(k), w as usize).iter().all(|p| *p == 0)) {
+        for (k, line) in (0..).zip(label.chunks(w as usize)) {
+            ee.write(row(k), line);
         }
     }
 }

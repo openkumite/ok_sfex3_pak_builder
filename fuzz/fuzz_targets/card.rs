@@ -1,9 +1,9 @@
 //! A saved memory card of any bytes, and then any calls of the card library, with any arguments. What is saved is
-//! loaded as it was.
+//! loaded as it was. A room's setup, which is somebody else's card, may be anything as well.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use sfex3_fuzz::{Input, program};
-use sfex3_pak::{card::Card, ee::Ee};
+use sfex3_pak::{card::Card, ee::Ee, network::understood};
 use std::cell::RefCell;
 
 const ASKED: [&str; 14] = [
@@ -28,6 +28,10 @@ const NAME: u32 = 0x10_0000;
 thread_local!(static EE: RefCell<Ee> = RefCell::new(Ee::new(&program()).expect("the program is good")));
 
 fuzz_target!(|data: &[u8]| {
+    if let Ok(setup) = std::str::from_utf8(data) {
+        _ = understood(setup);
+        _ = understood(&format!("sfex3 1 2 {setup}"));
+    }
     let mut d = Input(data);
     let len = d.u16().into();
     let mut card = Card::load(d.bytes(len));
