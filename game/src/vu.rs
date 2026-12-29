@@ -1000,9 +1000,11 @@ impl Vu {
         if of == self.of {
             return;
         }
+        // (the main processor may ask for the first unit's flags)
+        let first = self.size < 0x4000;
         let new = self.others.remove(&of).unwrap_or_else(|| Code {
-            noted: words.iter().any(|w| w[7] >> 7 == 0 && matches!(w[3] >> 1, 0x14..=0x1b)),
-            sticks: words.iter().any(|w| w[7] >> 7 == 0 && matches!(w[3] >> 1, 0x14..=0x17)),
+            noted: first || words.iter().any(|w| w[7] >> 7 == 0 && matches!(w[3] >> 1, 0x14..=0x1b)),
+            sticks: first || words.iter().any(|w| w[7] >> 7 == 0 && matches!(w[3] >> 1, 0x14..=0x17)),
             fast: (self.fast.iter())
                 .filter(|f| {
                     f.of.iter().all(|(pc, w)| words.get(*pc as usize).is_some_and(|b| u64::from_le_bytes(*b) == *w))

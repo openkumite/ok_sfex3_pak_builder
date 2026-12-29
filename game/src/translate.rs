@@ -1900,9 +1900,9 @@ pub fn translate(logic: &[u8], ee: &Ee) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 /// The module with these programs translated, each from its first instruction and after each end, and the list of them:
-/// each with its place in the table, its start, and what it was made of.
+/// each with its place in the table, its start, and what it was made of. `first`: for the first unit.
 #[cfg(fuzzing)]
-pub fn vector(logic: &[u8], programs: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<Vec<u32>>)> {
+pub fn vector(logic: &[u8], programs: &[Vec<u8>], first: bool) -> Result<(Vec<u8>, Vec<Vec<u32>>)> {
     let mut module = Module::read(logic)?;
     let calls = Calls {
         micro: module.export("fast_micro")?,
@@ -1913,12 +1913,12 @@ pub fn vector(logic: &[u8], programs: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<Vec<u3
     let mut lists = vec![];
     for p in programs {
         let mut micro = p.clone();
-        micro.resize(0x4000, 0);
+        micro.resize(if first { 0x1000 } else { 0x4000 }, 0);
         let count = p.len() / 8;
-        let used: Vec<bool> = (0..0x800).map(|k| k < count).collect();
+        let used: Vec<bool> = (0..micro.len() / 8).map(|k| k < count).collect();
         let ends = (0..count).filter(|k| micro[k * 8 + 7] >> 6 & 1 == 1).map(|k| k as u32 + 2);
         let mut list = vec![];
-        for p in group(&micro, &used, [0].into_iter().chain(ends).collect(), calls, false) {
+        for p in group(&micro, &used, [0].into_iter().chain(ends).collect(), calls, first) {
             list.extend([module.add(&p.code), p.start, p.of.len() as u32]);
             list.extend(p.of.iter().flat_map(|(a, w)| [*a, *w as u32, (*w >> 32) as u32]));
         }

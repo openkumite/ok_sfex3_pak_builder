@@ -124,8 +124,10 @@ fn main() -> Result<()> {
     let (mut ran, mut endless, mut plain) = (0, 0, 0);
     while start.elapsed() < time {
         let mut r = Random(seed);
+        // (the units take turns)
+        let first = seed % 2 == 1;
         let programs: Vec<Vec<u8>> = (0..32).map(|_| program(&mut r)).collect();
-        let (module, lists) = vector(&guest, &programs)?;
+        let (module, lists) = vector(&guest, &programs, first)?;
         let module = Module::new(&engine, module).map_err(|e| anyhow!("seed {seed}: a bad module: {e:#}"))?;
         let mut linker = Linker::new(&engine);
         wasi(&mut linker)?;
@@ -144,7 +146,7 @@ fn main() -> Result<()> {
             }
             for numbers in 0..4 {
                 let words = program.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b));
-                let mut case = vec![seed as u32 ^ (n as u32) << 8 ^ numbers, program.len() as u32 / 4];
+                let mut case = vec![seed as u32 ^ (n as u32) << 8 ^ numbers, first.into(), program.len() as u32 / 4];
                 case.extend(words.clone());
                 case.extend(list);
                 let to = room.call(&mut store, case.len() as u32)?;

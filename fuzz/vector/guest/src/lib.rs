@@ -51,13 +51,13 @@ impl Random {
     }
 }
 
-/// The case: the numbers' seed, the program's length and its words, and the list of what is translated. 0: the same,
+/// The case: the numbers' seed, whether it is for the first unit, the program's length and its words, and the list of what is translated. 0: the same,
 /// 1: the program does not end, more: the length of what is to say.
 #[unsafe(no_mangle)]
 extern "C" fn run() -> u32 {
     let case = ROOM.take();
-    let (seed, count) = (case[0], case[1] as usize);
-    let (program, mut list) = case[2..].split_at(count);
+    let (seed, first, count) = (case[0], case[1] == 1, case[2] as usize);
+    let (program, mut list) = case[3..].split_at(count);
     let mut fast = vec![];
     while let [table, start, of, rest @ ..] = list {
         let (words, rest) = rest.split_at(*of as usize * 3);
@@ -67,11 +67,12 @@ extern "C" fn run() -> u32 {
     }
     let unit = |fast: Vec<Fast>| {
         let mut r = Random(u64::from(seed) << 1 | 1);
-        let mut vu = Vu::new(0x4000);
+        let mut vu = Vu::new(if first { 0x1000 } else { 0x4000 });
         for (to, w) in vu.micro.as_chunks_mut::<4>().0.iter_mut().zip(program) {
             *to = w.to_le_bytes();
         }
-        for w in vu.mem[..0x4000].as_chunks_mut::<4>().0 {
+        let size = vu.size;
+        for w in vu.mem[..size].as_chunks_mut::<4>().0 {
             *w = r.number().to_le_bytes();
         }
         for n in 1..32 {
@@ -104,7 +105,9 @@ extern "C" fn run() -> u32 {
                 wrong += &format!(" vi{n} {:x} {:x}", one.vi[n], other.vi[n]);
             }
         }
-        for (name, n) in [("clip", 18), ("r", 20), ("pc", 26)] {
+        // (the main processor may read the flags of the first unit)
+        let flags = [("status", 16), ("mac", 17)].into_iter().filter(|_| first);
+        for (name, n) in [("clip", 18), ("r", 20), ("pc", 26)].into_iter().chain(flags) {
             if one.control(n) != other.control(n) {
                 wrong += &format!(" {name} {:x} {:x}", one.control(n), other.control(n));
             }
