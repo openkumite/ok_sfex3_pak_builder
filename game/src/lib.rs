@@ -3,12 +3,12 @@
 pub mod card;
 pub mod console;
 pub mod ee;
-#[cfg(not(feature = "translate"))]
+#[cfg(not(any(feature = "translate", fuzzing)))]
 mod engine;
 pub mod fast;
 mod four;
 pub mod gif;
-mod gs;
+pub mod gs;
 pub mod picture;
 pub mod spu;
 #[cfg(feature = "translate")]

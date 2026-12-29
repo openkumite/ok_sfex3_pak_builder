@@ -1,5 +1,6 @@
 [workspace]
 members = ["game"]
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
@@ -13,6 +14,7 @@ anyhow = "1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 unwrap_used = "warn"
