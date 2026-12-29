@@ -276,8 +276,7 @@ impl Machine {
                 let (count, id, at) = ((low & 0xffff) as usize * 16, low >> 28 & 7, (low >> 32) as u32);
                 // only the vector units are given the rest of the tag
                 if n < 2 && c.control >> 6 & 1 == 1 {
-                    let rest = head.get(8..16).context("a bad transfer")?.to_vec();
-                    data.extend(rest);
+                    data.extend_from_slice(head.get(8..16).context("a bad transfer")?);
                 }
                 let here = tag.wrapping_add(16);
                 let (from, next) = match id {

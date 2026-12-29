@@ -136,6 +136,8 @@ impl Vif {
                         }
                     }
                 }
+                // the half of the memory that the next program is given is filled anew for each: without one, for none
+                0x60.. if self.idle && imm >> 15 == 1 && self.mode != 2 => {}
                 0x60.. => self.unpack(vu, cmd, imm, count, body),
                 _ => bail!("unknown vector transfer {code:08x}"),
             }
