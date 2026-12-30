@@ -2,7 +2,7 @@
 use crate::{
     Fighter, Hit, common,
     moves::{self, Class, MEMORY, Step},
-    pose::{self, JOINTS, UNIT},
+    pose::{self, JOINTS, Turns, UNIT},
 };
 use glam::{Mat4, Quat, Vec2, Vec3, Vec3Swizzles};
 use ok_pak_common::{
@@ -33,6 +33,8 @@ const CANCEL: u32 = 16;
 /// Until when a throw can be broken.
 const BREAK: u32 = 12;
 const POWER: f32 = 3.;
+/// How long it takes from a walk or a guard into what has no motion of its own to lead there.
+const EASE: u32 = 6;
 
 /// A sound of this game's and how loud it is, 1 being as it was recorded.
 pub type Call = (String, f32);
@@ -96,6 +98,8 @@ pub struct Spark {
 struct Pair {
     throw: usize,
     tick: u32,
+    /// When it hurts: as they meet the floor.
+    when: u32,
     had: i32,
     broken: bool,
 }
@@ -116,6 +120,8 @@ pub struct Guest {
     /// Since they began, and how fast a motion goes by.
     age: u32,
     pace: f32,
+    /// The pose they come from.
+    from: Option<Turns>,
     /// Ahead and up, units a tick, and what each loses.
     speed: Vec2,
     slow: Vec2,
@@ -195,6 +201,7 @@ impl Guest {
             frame: 0,
             age: 0,
             pace: 1.,
+            from: None,
             speed: Vec2::ZERO,
             slow: Vec2::ZERO,
             sink: 0.,
@@ -235,10 +242,10 @@ impl Guest {
     fn now(&self) -> (u16, f32) {
         let s = self.steps[self.step];
         let frame = f32::from(s.from) + self.frame as f32 * self.pace;
-        let long = self.data.motions.get(&s.motion).map_or(1., |m| f32::from(m.ticks()));
-        // (they breathe, walk and lie on and on)
-        let round = s.long == u16::MAX && !matches!(self.act, Hurt | Guard | Fly | Rise | Jump | Spring(_));
-        (s.motion, if round { frame % long } else { frame })
+        let Some(m) = self.data.motions.get(&s.motion) else { return (s.motion, frame) };
+        // (that they breathe and lie on and on the disc does not say)
+        let round = m.next == Some(s.motion) || matches!(s.motion, common::STAND | common::CROUCH | common::LIE);
+        (s.motion, if round && s.long == u16::MAX { frame % f32::from(m.ticks()) } else { frame })
     }
     pub fn motion(&self) -> String {
         format!("sfex3_{}", self.now().0)
@@ -290,13 +297,36 @@ impl Guest {
 
     fn start(&mut self, act: Act, steps: Vec<Step>) {
         (self.act, self.steps, self.step, self.frame, self.age, self.pace) = (act, steps, 0, 0, 0, 1.);
-        (self.doing, self.struck, self.met, self.wants) = (None, None, None, None);
+        (self.doing, self.struck, self.met, self.wants, self.from) = (None, None, None, None, None);
     }
-    /// Unless they do it already.
+    /// Unless they do it already, and first what leads there. Hands that are out for a throw stay out.
     fn stay(&mut self, act: Act, motion: u16) {
-        if self.act != act || self.steps[0].motion != motion {
-            self.start(act, still(motion));
+        let last = self.steps.last().map_or(0, |s| s.motion);
+        if self.act == act && last == motion {
+            return;
         }
+        let before = match motion {
+            common::AHEAD | common::BACK => Some(motion - 1),
+            common::CROUCH if self.act != Crouch => Some(common::SINK),
+            common::STAND if last == common::CROUCH => Some(common::STRETCH),
+            _ => None,
+        };
+        let first = before.and_then(|motion| {
+            let long = self.data.motions.get(&motion)?.ticks();
+            Some(Step { motion, from: 0, long, land: false })
+        });
+        let (wants, (was, tick)) = (self.wants, self.now());
+        self.start(act, first.into_iter().chain(still(motion)).collect());
+        (self.wants, self.from) = (wants, Some(self.data.pose(was, tick)));
+    }
+    /// From a motion that is over into the next.
+    fn onward(&mut self) {
+        if self.frame >= u32::from(self.steps[self.step].long) && self.step + 1 < self.steps.len() {
+            (self.step, self.frame) = (self.step + 1, 0);
+        }
+    }
+    fn turn(&self) -> Quat {
+        Quat::from_rotation_y(self.face.x.atan2(self.face.z))
     }
     pub fn pose(&mut self, at: Vec3, forward: Vec3) {
         self.start(Stand, still(common::STAND));
@@ -336,9 +366,14 @@ impl Guest {
             Mat4::from_rotation_translation(Quat::from_rotation_y(face.x.atan2(face.z)), at + Vec3::Y * self.floor)
         };
         let data = Arc::clone(&self.data);
-        let picture = |(motion, tick): (u16, f32), m: Mat4| pose::bones(&data.pose(motion, tick)).map(|b| m * b);
+        let picture = |pose: Turns, m: Mat4| pose::bones(&pose).map(|b| m * b);
         let Some(pair) = &self.pair else {
-            let mut now = picture(self.now(), place(self.at + Vec3::Y * self.sink * UNIT, self.face));
+            let (motion, tick) = self.now();
+            let mut pose = data.pose(motion, tick);
+            if let Some(from) = self.from.filter(|_| self.age < EASE) {
+                pose = from.between(&pose, (self.age + 1) as f32 / (EASE + 1) as f32);
+            }
+            let mut now = picture(pose, place(self.at + Vec3::Y * self.sink * UNIT, self.face));
             let head = now[pose::HEAD].w_axis.truncate();
             let face = self.face.xz();
             let wish = foe.filter(|_| self.neutral()).map_or(Vec2::ZERO, |foe| {
@@ -356,12 +391,12 @@ impl Guest {
         };
         let throw = &data.book.throws[pair.throw];
         let side = if throw.same { self.face } else { -self.face };
-        let other = self.at + self.face * throw.ahead * UNIT;
-        let both = [
-            picture(moves::at(&throw.steps[0], pair.tick), place(self.at, self.face)),
-            picture(moves::at(&throw.steps[1], pair.tick), place(other, side)),
-        ];
-        self.shown = both;
+        let other = self.at + self.face * throw.ahead(pair.tick) * UNIT;
+        self.shown = [(0, self.at, self.face), (1, other, side)].map(|(i, at, face)| {
+            let gone = Mat4::from_translation(pose::flip(data.gone(&throw.steps[i], pair.tick)));
+            let (motion, tick) = moves::at(&throw.steps[i], pair.tick);
+            picture(data.pose(motion, tick), place(at, face) * gone)
+        });
     }
     pub fn matrices(&self) -> Vec<Mat4> {
         self.shown[0].to_vec()
@@ -555,23 +590,19 @@ impl Guest {
                 if let Some((_, 0)) = self.wants {
                     // nobody was there
                     self.begin(2, 2);
-                } else if dir > 6 {
+                } else if dir > 6 && self.wants.is_none() {
                     self.start(Spring(usize::from(ahead == 1) + 2 * usize::from(ahead == -1)), still(common::SPRING));
                 } else if danger && ahead == -1 {
                     let low = dir < 4;
                     self.stay(if low { Crouch } else { Stand }, common::GUARD + if low { 3 } else { 0 });
                 } else if dir < 4 {
-                    // (on the way down first)
-                    if self.act != Crouch {
-                        self.start(Crouch, still(common::SINK));
-                    } else if self.steps[0].motion != common::SINK || self.frame >= 8 {
-                        self.stay(Crouch, common::CROUCH);
-                    }
+                    self.stay(Crouch, common::CROUCH);
                 } else if ahead != 0 {
                     self.stay(Walk(ahead), if ahead > 0 { common::AHEAD } else { common::BACK });
                 } else {
                     self.stay(Stand, common::STAND);
                 }
+                self.onward();
                 self.speed = Vec2::X * if let Walk(w) = self.act { self.data.walk[usize::from(w < 0)] } else { 0. };
             }
             Spring(way) => {
@@ -616,12 +647,7 @@ impl Guest {
                     self.start(Stand, still(common::STAND));
                 }
             }
-            Win => {
-                let s = self.steps[self.step];
-                if self.frame >= u32::from(s.long) && self.step + 1 < self.steps.len() {
-                    (self.step, self.frame) = (self.step + 1, 0);
-                }
-            }
+            Win => self.onward(),
         }
     }
     fn lie(&mut self) {
@@ -676,8 +702,8 @@ impl Guest {
             return;
         }
         // a motion that went away from its place leaves them there
-        if end[2].abs() > 150. {
-            self.at -= self.face * end[2] * UNIT;
+        if end.hips.z.abs() > 150. {
+            self.at -= self.face * end.hips.z * UNIT;
         }
         let low = (6..12).contains(&m);
         if self.air() {
@@ -758,6 +784,11 @@ impl Guest {
         self.push *= 0.86;
         self.at += self.push;
         self.at += self.face * self.speed.x * UNIT;
+        let (motion, tick) = self.now();
+        if let Some(m) = self.data.motions.get(&motion).filter(|m| !m.way.is_empty()) {
+            // shortcut: up and down only in throws, until somebody's own motion lifts them
+            self.at += flat(self.turn() * pose::flip(m.gone(tick) - m.gone(tick - self.pace)));
+        }
         if !self.air() && !(self.act == Fly && self.steps[0].motion == common::FLY) {
             self.at.y = 0.;
             return;
@@ -804,9 +835,8 @@ impl Guest {
         let at = match pose::joint(b[3] as usize) {
             Some(j) => self.shown[0][j].transform_point3(on),
             None => {
-                let turn = Quat::from_rotation_y(self.face.x.atan2(self.face.z));
                 // (as on the hips when they stand: down, ahead and to the side)
-                self.shown[0][0].w_axis.truncate() + turn * pose::flip(Vec3::new(-b[2], b[0], -b[1]))
+                self.shown[0][0].w_axis.truncate() + self.turn() * pose::flip(Vec3::new(-b[2], b[0], -b[1]))
             }
         };
         (at, b[4] * UNIT)
@@ -1062,18 +1092,30 @@ impl Guest {
         (self.speed, self.push, self.at.y) = (Vec2::ZERO, Vec3::ZERO, 0.);
         let cost = self.data.book.moves.iter().find(|m| m.catch == Some(throw)).map_or(0, |m| m.cost);
         self.power -= f32::from(cost);
-        self.pair = Some(Pair { throw, tick: 0, had: other.health, broken: false });
+        self.pair = Some(Pair { throw, tick: 0, when: self.lands(throw), had: other.health, broken: false });
         self.hear("0_0", 0.6);
         self.settle(None);
     }
-    /// What the pair's throw takes, and when.
-    fn toll(&self, throw: usize) -> (i32, u32) {
+    /// When a throw brings the other's head or hips down to the floor.
+    fn lands(&self, throw: usize) -> u32 {
+        let t = &self.data.book.throws[throw];
+        let low = |tick: &u32| {
+            let (motion, at) = moves::at(&t.steps[1], *tick);
+            let up = pose::flip(self.data.gone(&t.steps[1], *tick)).y;
+            let bones = pose::bones(&self.data.pose(motion, at));
+            [1, pose::HEAD].iter().any(|b| bones[*b].w_axis.y + up < 0.4)
+        };
+        // (some leave them in the air)
+        (BREAK..t.long()).find(low).unwrap_or(t.long() * 7 / 10)
+    }
+    /// What the pair's throw takes.
+    fn toll(&self, throw: usize) -> i32 {
         let t = &self.data.book.throws[throw];
         let hits = t.steps[0].iter().filter_map(|s| self.data.motions.get(&s.motion)).flat_map(|m| &m.hits);
         let sum: i32 = hits.map(|h| i32::from(h.damage)).sum();
         // (most throws have no blow of their own to count)
         let least = if throw < self.data.book.usual { 40 } else { 65 };
-        (sum.clamp(least, 110) * 10000 / LIFE, t.long() * 7 / 10)
+        sum.clamp(least, 110) * 10000 / LIFE
     }
     /// `escape`: the other presses what breaks a throw. True when it is over: the other lies, or got away.
     pub fn step_grab(&mut self, escape: bool) -> bool {
@@ -1081,12 +1123,11 @@ impl Guest {
         self.spark = self.spark.map(|s| Spark { age: s.age + 1, ..s }).filter(|s| s.age < 14);
         let Some(pair) = &mut self.pair else { return true };
         pair.tick += 1;
-        let (throw, tick) = (pair.throw, pair.tick);
+        let (throw, tick, when) = (pair.throw, pair.tick, pair.when);
         if escape && tick < BREAK && throw < self.data.book.usual {
             pair.broken = true;
         }
         let broken = pair.broken;
-        let (_, when) = self.toll(throw);
         if broken {
             self.hear("1_6", 0.7);
         } else if tick == when {
@@ -1108,8 +1149,7 @@ impl Guest {
     }
     pub fn victim(&self) -> View {
         let Some(pair) = &self.pair else { return View::default() };
-        let (much, when) = self.toll(pair.throw);
-        let taken = if !pair.broken && pair.tick >= when { much } else { 0 };
+        let taken = if !pair.broken && pair.tick >= pair.when { self.toll(pair.throw) } else { 0 };
         let throw = &self.data.book.throws[pair.throw];
         let mut at = flat(self.shown[1][0].w_axis.truncate()) + Vec3::Y * self.floor;
         // (nobody lies in who threw them)
@@ -1298,8 +1338,8 @@ mod tests {
             }
         }
         // from the air
-        let kicks = [18, 24, 30, 36, 42].iter().any(|when| {
-            place(&mut g, 1.6);
+        let kicks = (12..45).step_by(3).any(|when| {
+            place(&mut g, 2.);
             let jump =
                 |t: i32| Pad { up: t < 6, right: t < 6, ..pad(if (0..2).contains(&(t - when)) { 8 } else { 0 }) };
             (0..80).for_each(|t| step(&mut g, [jump(t), pad(0)]));
@@ -1312,7 +1352,8 @@ mod tests {
         // each throw ends on the floor, or is broken
         for escape in [false, true] {
             place(&mut g, 0.9);
-            step(&mut g, [pad(5), pad(0)]);
+            // (a way that changes on the same tick loses no throw)
+            step(&mut g, [Pad { right: true, ..pad(5) }, pad(0)]);
             let other = g[1].view();
             assert!(g[0].grab(&other).is_some_and(|x| x.touches(&other)), "{id} takes hold of nobody");
             let v = throws(&mut g, escape, id);
@@ -1333,6 +1374,11 @@ mod tests {
                 continue;
             }
             for version in 0..3 {
+                let v = &data.book.moves[m].versions[version];
+                let own = v.steps.iter().any(|s| data.motions[&s.motion].gone(999.).z.abs() > 100.);
+                if own && !v.go.is_empty() {
+                    bad.push(format!("{id}: move {m} v{version} goes twice"));
+                }
                 let mut most = 0;
                 let mut told = String::new();
                 // (some only reach who is in the air)

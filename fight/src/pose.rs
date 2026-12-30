@@ -43,13 +43,38 @@ pub fn joint(part: usize) -> Option<usize> {
     }
 }
 
-/// Part way from one pose to another.
-pub fn between(a: &Pose, b: &Pose, t: f32) -> [f32; NUMBERS] {
-    std::array::from_fn(|i| {
-        // (an angle goes the short way round)
-        let way = if i < 3 { f32::from(b[i]) - f32::from(a[i]) } else { f32::from(b[i].wrapping_sub(a[i])) };
-        f32::from(a[i]) + way * t
-    })
+/// A pose as turns.
+#[derive(Clone, Copy)]
+pub struct Turns {
+    pub hips: Vec3,
+    /// Each to the bone it hangs on, but the upper arms to the chest: motions that share a pose turn collar and arm
+    /// against each other.
+    bones: [Quat; JOINTS],
+    waist: Quat,
+    collars: [Quat; 2],
+}
+impl Turns {
+    pub fn of(p: &Pose) -> Self {
+        let turn = |k: usize| {
+            let a = |n: usize| f32::from(p[3 * k + n]) * std::f32::consts::TAU / 65536.;
+            Quat::from_euler(EulerRot::ZYX, a(2), a(1), a(0))
+        };
+        let collars = [turn(5), turn(9)];
+        let mut bones = [13, 3, 4, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 18, 19].map(turn);
+        (bones[3], bones[6]) = (collars[0] * bones[3], collars[1] * bones[6]);
+        let [x, y, z] = [p[0], p[1], p[2]].map(f32::from);
+        // (a few motions leave the height to the move)
+        Self { hips: Vec3::new(x, if p[1] == 0 { -300. } else { y }, z), bones, waist: turn(2), collars }
+    }
+    /// Part way to another. Not by the angles: two that say nearly the same turn may be far apart.
+    pub fn between(&self, to: &Self, t: f32) -> Self {
+        Self {
+            hips: self.hips.lerp(to.hips, t),
+            bones: std::array::from_fn(|i| self.bones[i].slerp(to.bones[i], t)),
+            waist: self.waist.slerp(to.waist, t),
+            collars: std::array::from_fn(|i| self.collars[i].slerp(to.collars[i], t)),
+        }
+    }
 }
 
 /// Bones that turn as said and hang on each other. `waist`: how the body over the hips turns.
@@ -73,23 +98,13 @@ fn hang(hips: Vec3, waist: Quat, turns: [Quat; JOINTS], collars: [Quat; 2]) -> [
 }
 
 /// Where the bones are, over the place the fighter stands at.
-pub fn bones(p: &[f32; NUMBERS]) -> [Mat4; JOINTS] {
-    let turn = |k: usize| {
-        let a = |n: usize| p[3 * k + n] * std::f32::consts::TAU / 65536.;
-        Quat::from_euler(EulerRot::ZYX, a(2), a(1), a(0))
-    };
-    let waist = turn(2);
-    let chest = waist * turn(3);
-    let collars = [chest * turn(5), chest * turn(9)];
-    let mut t = [Quat::IDENTITY; JOINTS];
-    (t[0], t[1], t[HEAD]) = (turn(13), chest, chest * turn(4));
-    for (first, above, keys) in [(3, collars[0], 6), (6, collars[1], 10), (9, t[0], 14), (12, t[0], 17)] {
-        t[first] = above * turn(keys);
-        t[first + 1] = t[first] * turn(keys + 1);
-        t[first + 2] = t[first + 1] * turn(keys + 2);
+pub fn bones(p: &Turns) -> [Mat4; JOINTS] {
+    let mut t = p.bones;
+    t[1] = p.waist * t[1];
+    for i in 2..JOINTS {
+        t[i] = t[PARENT[i].unwrap_or(0)] * t[i];
     }
-    // (a few motions leave the height to the move)
-    hang(Vec3::new(p[0], if p[1] == 0. { -300. } else { p[1] }, p[2]), waist, t, collars)
+    hang(p.hips, p.waist, t, p.collars.map(|c| t[1] * c))
 }
 
 /// Upright, with the arms out to the sides.
@@ -107,4 +122,25 @@ pub fn rig() -> Rig {
     let kinds =
         [Hips, Chest, Head, ArmL, ElbowL, HandL, ArmR, ElbowR, HandR, ThighL, KneeL, FootL, ThighR, KneeR, FootR];
     Rig::new(bind.to_vec(), PARENT.to_vec(), kinds.map(Some).to_vec(), 1., None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_said_in_two_ways_stays_where_it_is() {
+        let degrees = |v: [f32; 3]| v.map(|a| (a * 65536. / 360.) as i32 as i16);
+        // the stance's collar and arm: turned a quarter and back, and with other angles
+        let pose = |collar, arm| {
+            let mut p = [0; NUMBERS];
+            p[15..18].copy_from_slice(&degrees(collar));
+            p[18..21].copy_from_slice(&degrees(arm));
+            Turns::of(&p)
+        };
+        let (a, b) = (pose([-33., 90., 57.], [-130., 60., 92.]), pose([90., 90., -90.], [-132., -30., 92.]));
+        let elbow = |t: &Turns| bones(t)[4].w_axis.truncate();
+        let half = elbow(&a.between(&b, 0.5));
+        assert!(elbow(&a).distance(elbow(&b)) < 0.03 && half.distance(elbow(&a)) < 0.03, "{half}");
+    }
 }
