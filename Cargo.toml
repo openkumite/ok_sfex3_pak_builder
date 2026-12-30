@@ -1,5 +1,5 @@
 [workspace]
-members = ["game"]
+members = ["fight", "game"]
 exclude = ["fuzz"]
 resolver = "3"
 

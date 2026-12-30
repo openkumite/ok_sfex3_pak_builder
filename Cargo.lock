@@ -672,6 +672,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ok_sfex3_fight"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "glam",
+ "ok_pak_common",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ok_sfex3_pak_builder"
 version = "0.2.0"
 dependencies = [
