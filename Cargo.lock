@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "ok_sfex3_fight"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "glam",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "ok_sfex3_pak_builder"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "kumite_pak",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "sfex3_pak"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "kumite_sdk",
