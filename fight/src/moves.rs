@@ -62,8 +62,9 @@ pub struct Move {
 pub struct Throw {
     /// The motions of who throws and who is thrown.
     pub steps: [Vec<Step>; 2],
-    /// How far ahead the other is, and whether they look the same way.
-    pub ahead: f32,
+    /// How far ahead the other is, at first and after so many ticks, and whether they look the same way.
+    ahead: [f32; 2],
+    near: f32,
     pub same: bool,
 }
 
@@ -122,7 +123,13 @@ impl Throw {
         let (pair, place) = s.split_once('@').context("a throw without a place")?;
         let (a, b) = pair.split_once('<').context("a throw of one")?;
         let same = place.ends_with('+');
-        Ok(Self { steps: [steps(f, a)?, steps(f, b)?], ahead: -place.trim_end_matches('+').parse::<f32>()?, same })
+        let (place, near) = place.trim_end_matches('+').split_once(':').unwrap_or((place.trim_end_matches('+'), "1"));
+        let (first, then) = place.split_once('>').unwrap_or((place, place));
+        let ahead = [-first.parse::<f32>()?, -then.parse::<f32>()?];
+        Ok(Self { steps: [steps(f, a)?, steps(f, b)?], ahead, near: near.parse()?, same })
+    }
+    pub fn ahead(&self, tick: u32) -> f32 {
+        self.ahead[0] + (self.ahead[1] - self.ahead[0]) * (tick as f32 / self.near).min(1.)
     }
     pub fn long(&self) -> u32 {
         self.steps.iter().map(|s| s.iter().map(|s| u32::from(s.long)).sum()).max().unwrap_or(1)

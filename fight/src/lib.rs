@@ -3,6 +3,7 @@
 //! command leads to which motion.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 use anyhow::{Context, Result, ensure};
+use glam::Vec3;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -12,13 +13,15 @@ pub mod model;
 pub mod moves;
 pub mod pose;
 
-use pose::{NUMBERS, Pose};
+use pose::{NUMBERS, Pose, Turns};
 
 /// Motions all fighters have, and where the own ones begin.
 pub mod common {
     pub const STAND: u16 = 0x100;
     pub const CROUCH: u16 = 0x101;
     pub const SINK: u16 = 0x102;
+    pub const STRETCH: u16 = 0x103;
+    /// Each after one that begins to go, with the number before it.
     pub const AHEAD: u16 = 0x105;
     pub const BACK: u16 = 0x107;
     pub const SPRING: u16 = 0x108;
@@ -71,11 +74,13 @@ impl Hit {
 
 #[derive(Clone, Deserialize)]
 pub struct Motion {
-    /// Ticks and the pose shown for them.
+    /// Ticks, and the pose they lead to: the first one is there at once, at tick 0.
     pub keys: Vec<(u16, usize)>,
-    #[serde(default)]
-    pub smooth: bool,
+    /// Where it goes on, over and over if with itself.
     pub next: Option<u16>,
+    /// How far they go along each key, by the disc's axes.
+    #[serde(default)]
+    pub way: Vec<[f32; 3]>,
     #[serde(default)]
     pub hits: Vec<Hit>,
     /// From, how long, and which parts nothing touches.
@@ -85,6 +90,24 @@ pub struct Motion {
 impl Motion {
     pub fn ticks(&self) -> u16 {
         self.keys.iter().map(|k| k.0).sum::<u16>().max(1)
+    }
+    /// The key that is on its way at a tick, and how much of it is done.
+    fn key(&self, tick: f32) -> (usize, f32) {
+        let mut left = tick + 1.;
+        for (k, (long, _)) in self.keys.iter().enumerate() {
+            let long = f32::from(*long);
+            if left <= long {
+                return (k, (left / long).max(0.));
+            }
+            left -= long;
+        }
+        (self.keys.len().saturating_sub(1), 1.)
+    }
+    /// How far it has taken the fighter at a tick.
+    pub fn gone(&self, tick: f32) -> Vec3 {
+        let (key, part) = self.key(tick);
+        let step = |k: usize| self.way.get(k).map_or(Vec3::ZERO, |w| Vec3::from(*w));
+        (0..key).map(step).sum::<Vec3>() + step(key) * part
     }
     /// Until its last blow is over.
     pub fn whole(&self) -> u16 {
@@ -150,21 +173,43 @@ impl Fighter {
         }
         Ok(fighter)
     }
-    /// The numbers of a motion's pose at a tick, which stays at its end.
-    pub fn pose(&self, id: u16, tick: f32) -> [f32; NUMBERS] {
-        let Some(m) = self.motions.get(&id).filter(|m| !m.keys.is_empty()) else {
-            return if id == common::STAND { [0.; NUMBERS] } else { self.pose(common::STAND, 0.) };
-        };
-        let mut start = 0.;
-        for (k, (long, pose)) in m.keys.iter().enumerate() {
-            let long = f32::from(*long);
-            if tick < start + long || k + 1 == m.keys.len() {
-                let next = m.keys.get(k + 1).filter(|_| m.smooth).map_or(*pose, |n| n.1);
-                let t = if long > 0. { ((tick - start) / long).clamp(0., 1.) } else { 0. };
-                return pose::between(&self.poses[*pose], &self.poses[next], t);
+    /// How far motions one after another have taken who is in them.
+    pub fn gone(&self, steps: &[moves::Step], mut tick: u32) -> Vec3 {
+        let mut all = Vec3::ZERO;
+        for s in steps {
+            let Some(m) = self.motions.get(&s.motion) else { continue };
+            let (from, long) = (f32::from(s.from), u32::from(s.long));
+            all += m.gone(from + tick.min(long.max(1) - 1) as f32) - m.gone(from - 1.);
+            if tick < long {
+                break;
             }
-            start += long;
+            tick -= long;
         }
-        [0.; NUMBERS]
+        all
+    }
+    /// The pose of a motion at a tick, which stays at its end.
+    pub fn pose(&self, id: u16, tick: f32) -> Turns {
+        let Some(m) = self.motions.get(&id).filter(|m| !m.keys.is_empty()) else {
+            return if id == common::STAND { Turns::of(&[0; NUMBERS]) } else { self.pose(common::STAND, 0.) };
+        };
+        let (key, part) = m.key(tick);
+        let pose = |k: usize| Turns::of(&self.poses[m.keys[k].1]);
+        pose(key.saturating_sub(1)).between(&pose(key), part)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_leads_to_its_pose() {
+        let m = r#"{"keys":[[1,0],[4,1],[2,2]],"next":null,"way":[[0,0,0],[8,0,0],[2,0,0]]}"#;
+        let m: Motion = serde_json::from_str(m).unwrap();
+        assert_eq!(
+            [0., 2., 4., 5., 6., 60.].map(|t| m.key(t)),
+            [(0, 1.), (1, 0.5), (1, 1.), (2, 0.5), (2, 1.), (2, 1.)]
+        );
+        assert_eq!([0., 2., 4., 6., 60.].map(|t| m.gone(t).x), [0., 4., 8., 10., 10.]);
     }
 }

@@ -756,7 +756,7 @@ dependencies = [
 [[package]]
 name = "ok_sfex3_converter"
 version = "0.1.0"
-source = "git+https://github.com/openkumite/ok_sfex3_converter?branch=main#66ad36c4e5de7bb210fbe664327e28776e7340f9"
+source = "git+https://github.com/openkumite/ok_sfex3_converter?branch=main#708f6e598262ef670653549c1aad9c0270663fd8"
 dependencies = [
  "anyhow",
  "ok_converter_common",
